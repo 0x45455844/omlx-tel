@@ -1,0 +1,234 @@
+#!/bin/bash
+# omlx-ctl — the OMLX family's ctl (R9): the verbs pibar's loop shells, over
+# native omlx, plus the reads a tier-0 port must answer.
+#
+#   omlx-ctl status  [PORT]   never shells a native verb: probes the port.
+#                             Prints READY / "loading / not ready yet" /
+#                             "not running" (the sentences bin/pibar reads),
+#                             a `pid` line when something listens.
+#   omlx-ctl up      [PORT]   native `omlx start` (waits for health). With
+#                             MODEL=<id> set, verifies after the wait that
+#                             MODEL is among the served ids, or fails naming
+#                             both — the splash-ctl verify shape.
+#   omlx-ctl stop    [PORT]   native `omlx stop`.
+#   omlx-ctl restart [PORT]   native `omlx restart`.
+#   omlx-ctl served_model [PORT]
+#                             THE THREE VERDICTS, splash-ctl's reference shape:
+#                             exit 0 with the served id on stdout; exit 1
+#                             REFUSED (401/403, or the key command failed —
+#                             something IS there and the key is not its key);
+#                             exit 2 UNANSWERED (no connection, no model row,
+#                             unparseable body). Verdict word goes to stderr;
+#                             stdout carries the id and nothing else.
+#   omlx-ctl key --show [PORT]
+#                             `engine-key show OMLX` — resolved, NEVER minted.
+#                             There is no bare `key` verb: this box does not
+#                             own the OMLX key store, and a ctl that could
+#                             mint would be the stale-copy hazard engine-key
+#                             exists to remove. PORT is accepted for interface
+#                             symmetry and ignored: one app key, not per-port.
+#
+# PORT defaults to $PORT, then 8000 (this box's OMLX declaration). The native
+# binary resolves $OMLX_BIN, then `command -v omlx`, then ~/.omlx/bin/omlx;
+# the key resolver $ENGINE_KEY_BIN, then `command -v engine-key`, then
+# ~/.local/bin/engine-key — the first two are the suite's seams.
+# OMLX_START_TIMEOUT / OMLX_STOP_TIMEOUT pass to the native --timeout flag.
+#
+# READ-ONLY beyond the verbs: status and served_model open no door but a GET
+# and write nothing; the switch decisions stay lib/port.py's, not this
+# script's — a ctl executes verbs, it does not decide them.
+set -u
+
+PROG=omlx-ctl
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+    exit 1
+}
+
+# ---- resolution seams ------------------------------------------------------
+
+OMLX_NATIVE=${OMLX_BIN:-}
+if [ -z "$OMLX_NATIVE" ]; then
+    OMLX_NATIVE=$(command -v omlx 2>/dev/null || true)
+    [ -n "$OMLX_NATIVE" ] || OMLX_NATIVE="$HOME/.omlx/bin/omlx"
+fi
+
+ENGINE_KEY_BIN=${ENGINE_KEY_BIN:-}
+if [ -z "$ENGINE_KEY_BIN" ]; then
+    ENGINE_KEY_BIN=$(command -v engine-key 2>/dev/null || true)
+    [ -n "$ENGINE_KEY_BIN" ] || ENGINE_KEY_BIN="$HOME/.local/bin/engine-key"
+fi
+
+PORT=${PORT:-8000}
+
+native() {
+    [ -x "$OMLX_NATIVE" ] || die "no omlx binary at $OMLX_NATIVE (set OMLX_BIN)"
+    "$OMLX_NATIVE" "$@"
+}
+
+# The app's key, in the one form a client may ask: read, never create.
+api_key() {
+    "$ENGINE_KEY_BIN" show OMLX
+}
+
+# ---- the reads (tier 0) ----------------------------------------------------
+
+# read_ids PORT — one GET of /v1/models with the app's key.
+# Prints the served ids, one per line. Exit: 0 some ids, 1 REFUSED, 2
+# UNANSWERED. The verdict mapping is splash-ctl's, and the mislabel hazard
+# with it: a body that parses but shapes wrong is UNANSWERED, never REFUSED —
+# a refusal tells the caller a live engine holds the port with the wrong key,
+# which a malformed body has not proven.
+read_ids() {
+    local port=$1 body code rc
+    local key
+    key=$(api_key) || { echo "REFUSED — the key command failed" >&2; return 1; }
+    body=$(mktemp "${TMPDIR:-/tmp}/omlx-ctl-models.XXXXXX") || return 2
+    code=$(curl -s -m 5 -o "$body" -w '%{http_code}' \
+            -H "Authorization: Bearer $key" \
+            "http://127.0.0.1:$port/v1/models" 2>/dev/null)
+    rc=$?
+    if [ $rc -ne 0 ] || [ "$code" = 000 ]; then
+        rm -f "$body"
+        echo "UNANSWERED — nothing answered :$port" >&2
+        return 2
+    fi
+    case "$code" in
+        401|403)
+            rm -f "$body"
+            echo "REFUSED — :$port answered HTTP $code" >&2
+            return 1 ;;
+        200) ;;
+        *)
+            rm -f "$body"
+            echo "UNANSWERED — :$port answered HTTP $code" >&2
+            return 2 ;;
+    esac
+    python3 - "$body" <<'PYEOF'
+import json, sys
+try:
+    rows = json.load(open(sys.argv[1])).get("data") or []
+except Exception:
+    sys.exit(2)
+ids = [r["id"] for r in rows
+       if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]]
+if not ids:
+    sys.exit(2)
+print("\n".join(ids))
+PYEOF
+    rc=$?
+    rm -f "$body"
+    if [ $rc -eq 2 ]; then
+        echo "UNANSWERED — no readable model row on :$port" >&2
+        return 2
+    fi
+    return 0
+}
+
+do_served_model() {
+    local ids rc
+    ids=$(read_ids "$PORT")
+    rc=$?
+    [ $rc -eq 0 ] || return $rc
+    printf '%s\n' "$ids" | head -n 1
+    return 0
+}
+
+do_status() {
+    local pid ids rc
+    pid=$(lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1)
+    if [ -z "$pid" ]; then
+        echo "port :$PORT  not running (no listener)"
+        return 0
+    fi
+    ids=$(read_ids "$PORT")
+    rc=$?
+    case $rc in
+        0) echo "port   :$PORT  READY"
+           more=$(printf '%s\n' "$ids" | tail -n +2 | grep -c .)
+           echo "model  $(printf '%s\n' "$ids" | head -n 1)$([ "$more" -gt 0 ] && echo " (+$more more)")" ;;
+        1) echo "port :$PORT  answering, but refusing our key (refused)" ;;
+        *) echo "port   :$PORT  loading / not ready yet" ;;
+    esac
+    echo "pid    $pid"
+    return 0
+}
+
+# ---- the verbs (over native omlx) ------------------------------------------
+
+verify_model() { # MODEL is set: the started engine must serve it
+    local want=$MODEL ids
+    ids=$(read_ids "$PORT") \
+        || die "up started the engine but :$PORT answers no id — cannot verify MODEL=$want"
+    printf '%s\n' "$ids" | grep -qxF "$want" \
+        || die "the engine answers for $(printf '%s\n' "$ids" | tr '\n' ' ')— not MODEL=$want"
+}
+
+do_up() {
+    if [ -n "${OMLX_START_TIMEOUT:-}" ]; then
+        native start --timeout "$OMLX_START_TIMEOUT"
+    else
+        native start
+    fi
+    if [ -n "${MODEL:-}" ]; then verify_model; fi
+}
+
+do_stop() {
+    if [ -n "${OMLX_STOP_TIMEOUT:-}" ]; then
+        native stop --timeout "$OMLX_STOP_TIMEOUT"
+    else
+        native stop
+    fi
+}
+
+do_restart() {
+    native restart
+}
+
+# ---- key: resolved, never minted --------------------------------------------
+
+do_key() {
+    case "${1:-}" in
+        --show)
+            shift
+            [ $# -le 1 ] || die "key --show takes at most a PORT"
+            # PORT is accepted for interface symmetry and ignored: engine-key
+            # resolves the one app key, and there is no per-port store to name.
+            "$ENGINE_KEY_BIN" show OMLX ;;
+        *)
+            die "key: only --show exists — this box does not own the OMLX key store, so nothing here mints" ;;
+    esac
+}
+
+# ---- dispatch ----------------------------------------------------------------
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    -h|--help|help) usage ;;
+esac
+
+case "$cmd" in
+    status|up|stop|restart|served_model)
+        [ $# -le 1 ] || die "$cmd takes at most a PORT"
+        [ $# -eq 1 ] && PORT=$1
+        ;;
+    key)
+        ;;
+    *)
+        die "unknown command: $cmd (try: $PROG help)"
+        ;;
+esac
+
+case "$cmd" in
+    status) do_status ;;
+    up) do_up ;;
+    stop) do_stop ;;
+    restart) do_restart ;;
+    served_model) do_served_model ;;
+    key) do_key "$@" ;;
+esac

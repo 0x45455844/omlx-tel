@@ -1,0 +1,10 @@
+{
+  "name": "omlx-tel",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "omlx family ctl for the pibar loop: up/stop/restart/status over native omlx, key resolved via engine-key, never minted",
+  "scripts": {
+    "test": "for f in tests/verbs.sh tests/status.sh tests/key.sh tests/served-model.sh; do sh \"$f\" || exit 1; done"
+  }
+}
