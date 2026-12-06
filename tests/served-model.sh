@@ -13,7 +13,8 @@ out=$(omlx-ctl served_model 8123 2>/dev/null) || fail "served_model rejected a s
 [ "$out" = "qwen3-27b-q4" ] || fail "served_model printed '$out'"
 ok "a serving engine answers its first id, exit 0"
 
-# refused: 401, and a failed key command — both say something IS there.
+# refused: 401 says something IS there with the wrong key; a failed key command
+# is REFUSED by splash-ctl's mapping though the port was never asked.
 export FAKE_CODE=401
 omlx-ctl served_model 8123 >/dev/null 2>&1
 [ $? -eq 1 ] || fail "401 did not read as REFUSED"
@@ -48,6 +49,16 @@ export FAKE_BODY='{"data":["a string",{"id":"qwen3-27b-q4"}]}'
 omlx-ctl served_model 8123 >/dev/null 2>&1
 [ $? -eq 2 ] || fail "a malformed first row read as an id despite a valid later row"
 ok "a malformed first row is UNANSWERED despite a valid later row"
+
+# A `data` that parses but is not a list of rows is UNANSWERED, never a false
+# success: dict- and int-shaped bodies both.
+export FAKE_BODY='{"data":{"id":"qwen3-27b-q4"}}'
+omlx-ctl served_model 8123 >/dev/null 2>&1
+[ $? -eq 2 ] || fail "dict-shaped data read as a false success"
+export FAKE_BODY='{"data":123}'
+omlx-ctl served_model 8123 >/dev/null 2>&1
+[ $? -eq 2 ] || fail "int-shaped data read as a false success"
+ok "dict- and int-shaped data read UNANSWERED, exit 2"
 
 teardown
 echo "served-model.sh: all passed"

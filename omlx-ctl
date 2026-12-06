@@ -15,10 +15,13 @@
 #   omlx-ctl served_model [PORT]
 #                             THE THREE VERDICTS, splash-ctl's reference shape:
 #                             exit 0 with the served id on stdout; exit 1
-#                             REFUSED (401/403, or the key command failed —
-#                             something IS there and the key is not its key);
+#                             REFUSED — 401/403 says something IS there and the
+#                             key is not its key; a failed key command is
+#                             REFUSED by splash-ctl's mapping though the port
+#                             was never asked, and status says so plainly;
 #                             exit 2 UNANSWERED (no connection, no model row,
-#                             unparseable body). Verdict word goes to stderr;
+#                             unparseable body, or a body that parses but
+#                             shapes wrong). Verdict word goes to stderr;
 #                             stdout carries the id and nothing else.
 #   omlx-ctl key --show [PORT]
 #                             `engine-key show OMLX` — resolved, NEVER minted.
@@ -118,18 +121,21 @@ read_ids() {
 import json, sys
 try:
     rows = json.load(open(sys.argv[1])).get("data") or []
+    first = rows[0] if isinstance(rows, list) and rows else None
+    if not isinstance(first, dict) or not isinstance(first.get("id"), str) or not first["id"]:
+        sys.exit(2)
+    ids = "\n".join(r["id"] for r in rows
+                    if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"])
 except Exception:
     sys.exit(2)
-first = rows[0] if rows else None
-if not isinstance(first, dict) or not isinstance(first.get("id"), str) or not first["id"]:
-    sys.exit(2)
-print("\n".join(r["id"] for r in rows
-                if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]))
+print(ids)
 PYEOF
     rc=$?
     rm -f "$body"
-    if [ $rc -eq 2 ]; then
-        echo "UNANSWERED — no readable model row on :$port" >&2
+    if [ $rc -ne 0 ]; then
+        # Any failure of the row reader is UNANSWERED: a body that parsed but
+        # shapes wrong must never reach the caller as success with no ids.
+        echo "UNANSWERED — no readable model row on :$port (row reader rc=$rc)" >&2
         return 2
     fi
     return 0
