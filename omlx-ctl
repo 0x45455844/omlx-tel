@@ -33,6 +33,8 @@
 # the key resolver $ENGINE_KEY_BIN, then `command -v engine-key`, then
 # ~/.local/bin/engine-key — the first two are the suite's seams.
 # OMLX_START_TIMEOUT / OMLX_STOP_TIMEOUT pass to the native --timeout flag.
+# restart passes no timeout: native `restart` accepts --timeout and no caller
+# sets one — a slow restart needs that twin wired; say so and it is one line.
 #
 # READ-ONLY beyond the verbs: status and served_model open no door but a GET
 # and write nothing; the switch decisions stay lib/port.py's, not this
@@ -77,15 +79,20 @@ api_key() {
 # ---- the reads (tier 0) ----------------------------------------------------
 
 # read_ids PORT — one GET of /v1/models with the app's key.
-# Prints the served ids, one per line. Exit: 0 some ids, 1 REFUSED, 2
-# UNANSWERED. The verdict mapping is splash-ctl's, and the mislabel hazard
-# with it: a body that parses but shapes wrong is UNANSWERED, never REFUSED —
-# a refusal tells the caller a live engine holds the port with the wrong key,
-# which a malformed body has not proven.
+# Prints the served ids, one per line. Exit: 0 some ids, 1 REFUSED (the port
+# answered with the wrong key), 2 UNANSWERED, 3 REFUSED because the key command
+# itself failed — the verdict is REFUSED either way (splash-ctl maps a failed
+# key to it too), but the causes stay distinct because status must not claim
+# the port answered when it was never asked. The verdict mapping is
+# splash-ctl's, and the mislabel hazard with it: a body that parses but shapes
+# wrong is UNANSWERED, never REFUSED — a refusal tells the caller a live engine
+# holds the port with the wrong key, which a malformed body has not proven. And
+# the verdict reads rows[0] ALONE, as the reference does: a malformed first row
+# is UNANSWERED even when a later row parses.
 read_ids() {
     local port=$1 body code rc
     local key
-    key=$(api_key) || { echo "REFUSED — the key command failed" >&2; return 1; }
+    key=$(api_key) || { echo "REFUSED — the key command failed" >&2; return 3; }
     body=$(mktemp "${TMPDIR:-/tmp}/omlx-ctl-models.XXXXXX") || return 2
     code=$(curl -s -m 5 -o "$body" -w '%{http_code}' \
             -H "Authorization: Bearer $key" \
@@ -113,11 +120,11 @@ try:
     rows = json.load(open(sys.argv[1])).get("data") or []
 except Exception:
     sys.exit(2)
-ids = [r["id"] for r in rows
-       if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]]
-if not ids:
+first = rows[0] if rows else None
+if not isinstance(first, dict) or not isinstance(first.get("id"), str) or not first["id"]:
     sys.exit(2)
-print("\n".join(ids))
+print("\n".join(r["id"] for r in rows
+                if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]))
 PYEOF
     rc=$?
     rm -f "$body"
@@ -132,13 +139,15 @@ do_served_model() {
     local ids rc
     ids=$(read_ids "$PORT")
     rc=$?
-    [ $rc -eq 0 ] || return $rc
-    printf '%s\n' "$ids" | head -n 1
-    return 0
+    case $rc in
+        0) printf '%s\n' "$ids" | head -n 1; return 0 ;;
+        3) return 1 ;;   # same verdict as 1; the split is for status's sentence
+        *) return $rc ;;
+    esac
 }
 
 do_status() {
-    local pid ids rc
+    local pid ids rc more
     pid=$(lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1)
     if [ -z "$pid" ]; then
         echo "port :$PORT  not running (no listener)"
@@ -151,6 +160,7 @@ do_status() {
            more=$(printf '%s\n' "$ids" | tail -n +2 | grep -c .)
            echo "model  $(printf '%s\n' "$ids" | head -n 1)$([ "$more" -gt 0 ] && echo " (+$more more)")" ;;
         1) echo "port :$PORT  answering, but refusing our key (refused)" ;;
+        3) echo "port :$PORT  not queried — the key command failed (refused)" ;;
         *) echo "port   :$PORT  loading / not ready yet" ;;
     esac
     echo "pid    $pid"
@@ -159,10 +169,15 @@ do_status() {
 
 # ---- the verbs (over native omlx) ------------------------------------------
 
-verify_model() { # MODEL is set: the started engine must serve it
-    local want=$MODEL ids
-    ids=$(read_ids "$PORT") \
-        || die "up started the engine but :$PORT answers no id — cannot verify MODEL=$want"
+verify_model() { # MODEL is set: the started engine must serve it (start succeeded)
+    local want=$MODEL ids rc
+    ids=$(read_ids "$PORT")
+    rc=$?
+    case $rc in
+        0) ;;
+        3) die "up started the engine but the key command failed — cannot verify MODEL=$want" ;;
+        *) die "up started the engine but :$PORT answers no id — cannot verify MODEL=$want" ;;
+    esac
     printf '%s\n' "$ids" | grep -qxF "$want" \
         || die "the engine answers for $(printf '%s\n' "$ids" | tr '\n' ' ')— not MODEL=$want"
 }
@@ -173,6 +188,8 @@ do_up() {
     else
         native start
     fi
+    local rc=$?
+    [ "$rc" -eq 0 ] || die "native omlx start failed (rc=$rc) — the engine was not started, MODEL was not verified"
     if [ -n "${MODEL:-}" ]; then verify_model; fi
 }
 

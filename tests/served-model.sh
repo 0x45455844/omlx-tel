@@ -42,5 +42,12 @@ omlx-ctl served_model 8123 >/dev/null 2>&1
 [ $? -eq 2 ] || fail "an unparseable body did not read UNANSWERED"
 ok "dead port, empty row, wrong shape and garbage all read UNANSWERED, exit 2"
 
+# The verdict reads rows[0] alone, as splash-ctl does: a malformed first row is
+# UNANSWERED even when a later row parses.
+export FAKE_BODY='{"data":["a string",{"id":"qwen3-27b-q4"}]}'
+omlx-ctl served_model 8123 >/dev/null 2>&1
+[ $? -eq 2 ] || fail "a malformed first row read as an id despite a valid later row"
+ok "a malformed first row is UNANSWERED despite a valid later row"
+
 teardown
 echo "served-model.sh: all passed"

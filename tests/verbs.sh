@@ -39,5 +39,25 @@ OMLX_START_TIMEOUT=30 omlx-ctl up 8123 >/dev/null || fail "up with a timeout fai
 grep -qx 'omlx start --timeout 30' <<< "$(recorded)" || fail "timeout not passed: $(recorded)"
 ok "OMLX_START_TIMEOUT passes to native --timeout"
 
+# A failing native start fails `up` and names it: a verb whose header says
+# "waits for health" must not report success for a failed start, and pibar's
+# run_cmd/exit_rule trust the verb's exit code.
+: > "$CALLS"
+err=$(FAKE_OMLX_RC=1 omlx-ctl up 8123 2>&1) && fail "up accepted a failed native start"
+grep -q 'native omlx start failed' <<< "$err" || fail "up does not name the start failure: $err"
+ok "up fails when native start fails, naming it"
+
+# stop and restart propagate the native rc — the shape up must match.
+: > "$CALLS"
+FAKE_OMLX_RC=1 omlx-ctl stop 8123 >/dev/null 2>&1 && fail "stop swallowed the native rc"
+FAKE_OMLX_RC=1 omlx-ctl restart 8123 >/dev/null 2>&1 && fail "restart swallowed the native rc"
+ok "stop and restart propagate the native rc"
+
+# OMLX_STOP_TIMEOUT passes through to the native --timeout, like START's.
+: > "$CALLS"
+OMLX_STOP_TIMEOUT=45 omlx-ctl stop 8123 >/dev/null || fail "stop with a timeout failed"
+grep -qx 'omlx stop --timeout 45' <<< "$(recorded)" || fail "stop timeout not passed: $(recorded)"
+ok "OMLX_STOP_TIMEOUT passes to native --timeout"
+
 teardown
 echo "verbs.sh: all passed"

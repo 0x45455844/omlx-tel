@@ -21,7 +21,7 @@ setup() {
     cat > "$SANDBOX/bin/omlx" <<'EOF'
 #!/bin/sh
 printf 'omlx %s\n' "$*" >> "${FAKE_CALLS:?}"
-exit 0
+exit "${FAKE_OMLX_RC:-0}"
 EOF
 
     # lsof: prints the pid named by FAKE_LISTEN_PID ("" = nothing listens).

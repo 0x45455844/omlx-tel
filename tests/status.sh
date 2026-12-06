@@ -38,5 +38,15 @@ out=$(omlx-ctl status 8123) || fail "status exited nonzero on a refusing port"
 grep -q 'refusing our key' <<< "$out" || fail "status does not name the refusal: $out"
 ok "a refusing port is named as refused, not as down"
 
+# The port was never asked: a failed key command must not be told the port
+# answered and refused our key.
+unset FAKE_CODE
+export FAKE_ENGINE_KEY_RC=1
+out=$(omlx-ctl status 8123) || fail "status exited nonzero on a failed key command"
+grep -q 'not queried' <<< "$out" || fail "status blames the port for a failed key command: $out"
+grep -q '(refused)' <<< "$out" || fail "the failed-key sentence lost the refused verdict: $out"
+unset FAKE_ENGINE_KEY_RC
+ok "a failed key command reads refused without claiming the port answered"
+
 teardown
 echo "status.sh: all passed"
