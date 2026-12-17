@@ -48,12 +48,18 @@
 #   omlx-ctl state   [PORT] [MODEL]
 #                             the tier-2 observation: GET /v1/models/status,
 #                             one line per model — `MODEL  loaded|unloaded` +
-#                             `is_loading` when mid-load. With MODEL, prints
-#                             that model's line alone and exits 0 when it is
-#                             found, 1 when the status answers but names no
-#                             such model. This is the read the unload/load
-#                             verbs leave the caller to make: the routes answer
-#                             a request, the state answers what is resident.
+#                             `is_loading` when mid-load. A LONE arg is always
+#                             the MODEL, never a PORT (an all-digits model id
+#                             would otherwise read as a port and silently print
+#                             every model's line): `state` alone reads the
+#                             default port's whole server, `state MODEL` that
+#                             model's line alone (exit 1 when the status names
+#                             no such model), `state PORT MODEL` both. A
+#                             whole-server read on a non-default port is not an
+#                             invocation — the default port serves it. This is
+#                             the read the unload/load verbs leave the caller to
+#                             make: the routes answer a request, the state
+#                             answers what is resident.
 #   omlx-ctl key --show [PORT]
 #                             `engine-key show OMLX` — resolved, NEVER minted.
 #                             There is no bare `key` verb: this box does not
@@ -233,7 +239,8 @@ do_unload() {
     code=$(post_route POST "/v1/models/$model/unload" "$bodyfile") || {
         local rc=$?
         rm -f "$bodyfile"
-        [ $rc -eq 1 ] && die "unload REFUSED — :$PORT answered with the wrong key"
+        # post_route returns 0/2/3 only — a 401/403 wrong key is the `case`
+        # below's, not a return code, so there is no rc=1 branch to take.
         [ $rc -eq 3 ] && die "unload REFUSED — the key command failed"
         return $rc
     }
@@ -256,12 +263,16 @@ do_load() {
     code=$(post_route POST "/v1/models/$model/load" "$bodyfile") || {
         local rc=$?
         rm -f "$bodyfile"
-        [ $rc -eq 1 ] && die "load REFUSED — :$PORT answered with the wrong key"
+        # post_route returns 0/2/3 only — a 401/403 wrong key is the `case`
+        # below's, not a return code, so there is no rc=1 branch to take.
         [ $rc -eq 3 ] && die "load REFUSED — the key command failed"
         return $rc
     }
     case "$code" in
-        200) echo "loaded $model" ;;
+        # The server's own message rides the line: it distinguishes "Already
+        # loaded" from "Loaded" — the doc comment promises the note, so the
+        # code prints it rather than a flat "loaded".
+        200) echo "$(detail "$bodyfile")" ;;
         404) die "load: no such model $model ($(detail "$bodyfile"))" ;;
         409) die "load: $model refused ($(detail "$bodyfile"))" ;;
         507) die "load: out of memory for $model ($(detail "$bodyfile"))" ;;
@@ -426,11 +437,14 @@ case "$cmd" in
         ;;
     state)
         # [PORT] [MODEL] — at most two; the MODEL is optional (state reads the
-        # whole server's status when no model is named).
+        # whole server's status when no model is named). A LONE arg is always
+        # the MODEL, never a PORT: state's MODEL is optional, so a bare number
+        # could be an all-digits model id, and reading it as a port would
+        # silently print every model's line instead of that one. A PORT is
+        # only ever the first of two args.
         [ $# -le 2 ] || die "state takes [PORT] [MODEL]"
         if [ $# -eq 2 ]; then PORT=$1; ARG_MODEL=$2
-        elif [ $# -eq 1 ]; then
-            case $1 in (*[!0-9]*|'') ARG_MODEL=$1 ;; (*) PORT=$1 ;; esac
+        elif [ $# -eq 1 ]; then ARG_MODEL=$1
         fi
         ;;
     key)

@@ -67,8 +67,15 @@ export FAKE_CODE=200 FAKE_BODY='{"status":"ok","model_id":"qwen3-27b-q4","messag
 out=$(omlx-ctl load 8123 qwen3-27b-q4) || fail "load exited $? : $out"
 grep -q '/v1/models/qwen3-27b-q4/load' <<< "$(recorded)" \
     || fail "load did not POST the load route: $(recorded)"
-grep -q 'loaded qwen3-27b-q4' <<< "$out" || fail "load did not confirm: $out"
-ok "load POSTs the route and confirms"
+grep -q 'Loaded qwen3-27b-q4' <<< "$out" || fail "load did not print the server's note: $out"
+ok "load POSTs the route and prints the server's own note"
+
+# already loaded: the server's note distinguishes it from a fresh load.
+: > "$CALLS"
+export FAKE_CODE=200 FAKE_BODY='{"status":"ok","model_id":"qwen3-27b-q4","message":"Already loaded: qwen3-27b-q4"}'
+out=$(omlx-ctl load 8123 qwen3-27b-q4) || fail "load exited $? on an already-loaded model"
+grep -q 'Already loaded: qwen3-27b-q4' <<< "$out" || fail "load did not carry the server's already-loaded note: $out"
+ok "an already-loaded load carries the server's distinct note"
 
 # 507 out of memory names it; 409 busy names it.
 export FAKE_CODE=507 FAKE_BODY='{"detail":"Insufficient memory"}'
@@ -87,7 +94,10 @@ ok "507 and 409 each exit 1 naming the cause"
 : > "$CALLS"
 export FAKE_CODE=200
 export FAKE_BODY='{"models":[{"id":"qwen3-27b-q4","loaded":true,"is_loading":false},{"id":"llama-3b-q4","loaded":false,"is_loading":false}]}'
-out=$(omlx-ctl state 8123) || fail "state exited $? : $out"
+# whole server on the default port: `state` with no arg (a lone arg is always
+# the MODEL, so a port-only whole-server read is not an invocation — the
+# default port serves it).
+out=$(omlx-ctl state) || fail "state exited $? : $out"
 grep -q '/v1/models/status' <<< "$(recorded)" || fail "state did not GET the status route: $(recorded)"
 # curl defaults to GET with no -X; the route is the claim, not the flag.
 if grep -q 'X POST' <<< "$(recorded)"; then fail "state used POST, not GET: $(recorded)"; fi
@@ -97,7 +107,7 @@ ok "state reads loaded/unloaded per model off the status route"
 
 # is_loading is named when a model is mid-load.
 export FAKE_BODY='{"models":[{"id":"qwen3-27b-q4","loaded":false,"is_loading":true}]}'
-out=$(omlx-ctl state 8123) || fail "state exited $? on a loading model"
+out=$(omlx-ctl state) || fail "state exited $? on a loading model"
 grep -q 'qwen3-27b-q4  unloaded  (is_loading)' <<< "$out" || fail "state did not name is_loading: $out"
 ok "state names a model that is mid-load"
 
@@ -108,6 +118,14 @@ out=$(omlx-ctl state 8123 qwen3-27b-q4) || fail "state MODEL exited $? : $out"
 omlx-ctl state 8123 ghost >/dev/null 2>&1
 [ $? -eq 1 ] || fail "state on an unnamed model did not exit 1"
 ok "state MODEL prints its line alone and exits 1 on a model not named"
+
+# an all-digits model id is a MODEL, never a PORT: a lone numeric arg reads as
+# the model, so `state 8123` (8123 being a model id) prints that model's line,
+# not every model's. The heuristic that read a lone number as a port is gone.
+export FAKE_BODY='{"models":[{"id":"8123","loaded":true,"is_loading":false},{"id":"qwen3-27b-q4","loaded":false,"is_loading":false}]}'
+out=$(omlx-ctl state 8123) || fail "state on an all-digits model id exited $? : $out"
+[ "$out" = "8123  loaded" ] || fail "state read an all-digits id as a port, printing '$out'"
+ok "an all-digits model id is read as the model, not as a port"
 
 teardown
 echo "tier-2 verbs: all ok"
