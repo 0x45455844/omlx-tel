@@ -23,6 +23,37 @@
 #                             unparseable body, or a body that parses but
 #                             shapes wrong). Verdict word goes to stderr;
 #                             stdout carries the id and nothing else.
+#   omlx-ctl unload  [PORT] MODEL
+#                             tier 2's first leg: the running server releases
+#                             MODEL's weights over the API
+#                             (POST /v1/models/{id}/unload) while the process
+#                             lives — the native CLI has no such verb. PORT is
+#                             the family's first positional (status [PORT]);
+#                             a bare PORT with no MODEL is a call error, never
+#                             a route hit with the port as the model. Exit 0
+#                             when the server released now ({"status":"ok"}) or
+#                             queued it behind active requests
+#                             ({"status":"unloading"}, HTTP 202); exit 1 naming
+#                             the cause on 400 (not loaded), 404 (no such
+#                             model), 409 (still loading), 401/403 (REFUSED).
+#                             The caller reads the released state back with
+#                             `state`, never from this verb's exit alone.
+#   omlx-ctl load    [PORT] MODEL
+#                             the return leg (POST /v1/models/{id}/load):
+#                             blocks until the weights are resident, then
+#                             exit 0. Already loaded is exit 0 with the
+#                             server's own "Already loaded" note. Exit 1
+#                             naming the cause on 404 / 409 (busy, loading) /
+#                             507 (out of memory) / 401/403 (REFUSED).
+#   omlx-ctl state   [PORT] [MODEL]
+#                             the tier-2 observation: GET /v1/models/status,
+#                             one line per model — `MODEL  loaded|unloaded` +
+#                             `is_loading` when mid-load. With MODEL, prints
+#                             that model's line alone and exits 0 when it is
+#                             found, 1 when the status answers but names no
+#                             such model. This is the read the unload/load
+#                             verbs leave the caller to make: the routes answer
+#                             a request, the state answers what is resident.
 #   omlx-ctl key --show [PORT]
 #                             `engine-key show OMLX` — resolved, NEVER minted.
 #                             There is no bare `key` verb: this box does not
@@ -152,6 +183,149 @@ do_served_model() {
     esac
 }
 
+# ---- the tier-2 verbs (over the server's model routes) ----------------------
+# The native CLI has no unload/load verb; the running server exposes them as
+# POST /v1/models/{id}/unload and /load. These ride the same key + curl shape
+# as read_ids: the app key resolves through engine-key, the verdict words are
+# the family's (REFUSED for a wrong key, never a silent fail-open).
+
+# post_route METHOD PATH BODYFILE — one authenticated request; the response
+# body lands in BODYFILE (the CALLER's file, made before the call: a command
+# substitution takes the whole function with it, so a body path set inside one
+# is lost when it returns — read_ids makes its file the same way). Prints the
+# HTTP code on stdout. Exit: 0 the request went out (any HTTP code), 2 nothing
+# answered (the verdict is UNANSWERED, and the caller says so), 3 the key
+# command failed (REFUSED).
+post_route() {
+    local method=$1 path=$2 bodyfile=$3 code rc
+    local key
+    key=$(api_key) || { echo "REFUSED — the key command failed" >&2; return 3; }
+    code=$(curl -s -m 30 -X "$method" -o "$bodyfile" -w '%{http_code}' \
+            -H "Authorization: Bearer $key" \
+            "http://127.0.0.1:$PORT$path" 2>/dev/null)
+    rc=$?
+    if [ $rc -ne 0 ] || [ "$code" = 000 ]; then
+        echo "UNANSWERED — nothing answered :$PORT" >&2
+        return 2
+    fi
+    printf '%s' "$code"
+}
+
+# detail BODYFILE — the server's own message from a response body, for a
+# refusal line. Empty when the body is absent or does not parse.
+detail() {
+    local bodyfile=$1
+    [ -n "$bodyfile" ] && [ -s "$bodyfile" ] || { echo ""; return; }
+    python3 - "$bodyfile" <<'PYEOF' 2>/dev/null || echo ""
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print(d.get("detail") or d.get("message") or "")
+except Exception:
+    print("")
+PYEOF
+}
+
+do_unload() {
+    local model=${1:-} code bodyfile
+    [ -n "$model" ] || die "unload takes [PORT] MODEL — a bare PORT is not a model to release"
+    bodyfile=$(mktemp "${TMPDIR:-/tmp}/omlx-ctl-unload.XXXXXX") || return 2
+    code=$(post_route POST "/v1/models/$model/unload" "$bodyfile") || {
+        local rc=$?
+        rm -f "$bodyfile"
+        [ $rc -eq 1 ] && die "unload REFUSED — :$PORT answered with the wrong key"
+        [ $rc -eq 3 ] && die "unload REFUSED — the key command failed"
+        return $rc
+    }
+    case "$code" in
+        200) echo "unloaded $model" ;;
+        202) echo "unloading $model — queued behind active requests" ;;
+        400) die "unload: $model is not loaded ($(detail "$bodyfile"))" ;;
+        404) die "unload: no such model $model ($(detail "$bodyfile"))" ;;
+        409) die "unload: $model is still loading ($(detail "$bodyfile"))" ;;
+        401|403) die "unload REFUSED — :$PORT answered HTTP $code" ;;
+        *) die "unload: :$PORT answered HTTP $code ($(detail "$bodyfile"))" ;;
+    esac
+    rm -f "$bodyfile"
+}
+
+do_load() {
+    local model=${1:-} code bodyfile
+    [ -n "$model" ] || die "load takes [PORT] MODEL — a bare PORT is not a model to bring back"
+    bodyfile=$(mktemp "${TMPDIR:-/tmp}/omlx-ctl-load.XXXXXX") || return 2
+    code=$(post_route POST "/v1/models/$model/load" "$bodyfile") || {
+        local rc=$?
+        rm -f "$bodyfile"
+        [ $rc -eq 1 ] && die "load REFUSED — :$PORT answered with the wrong key"
+        [ $rc -eq 3 ] && die "load REFUSED — the key command failed"
+        return $rc
+    }
+    case "$code" in
+        200) echo "loaded $model" ;;
+        404) die "load: no such model $model ($(detail "$bodyfile"))" ;;
+        409) die "load: $model refused ($(detail "$bodyfile"))" ;;
+        507) die "load: out of memory for $model ($(detail "$bodyfile"))" ;;
+        401|403) die "load REFUSED — :$PORT answered HTTP $code" ;;
+        *) die "load: :$PORT answered HTTP $code ($(detail "$bodyfile"))" ;;
+    esac
+    rm -f "$bodyfile"
+}
+
+do_state() {
+    local model=${1:-} body code rc key
+    # The body file is made HERE, not in post_route's subshell: a command
+    # substitution takes the whole function with it, so a POST_BODY set inside
+    # one is lost when it returns. read_ids makes its file the same way.
+    key=$(api_key) || { echo "REFUSED — the key command failed" >&2; return 3; }
+    body=$(mktemp "${TMPDIR:-/tmp}/omlx-ctl-state.XXXXXX") || return 2
+    code=$(curl -s -m 5 -o "$body" -w '%{http_code}' \
+            -H "Authorization: Bearer $key" \
+            "http://127.0.0.1:$PORT/v1/models/status" 2>/dev/null)
+    rc=$?
+    if [ $rc -ne 0 ] || [ "$code" = 000 ]; then
+        rm -f "$body"
+        echo "UNANSWERED — nothing answered :$PORT" >&2
+        return 2
+    fi
+    case "$code" in
+        401|403)
+            rm -f "$body"
+            echo "REFUSED — :$PORT answered HTTP $code" >&2
+            return 1 ;;
+        200) ;;
+        *)
+            rm -f "$body"
+            echo "UNANSWERED — :$PORT answered HTTP $code" >&2
+            return 2 ;;
+    esac
+    python3 - "$body" "$model" <<'PYEOF'
+import json, sys
+body, want = sys.argv[1], sys.argv[2]
+try:
+    models = json.load(open(body)).get("models") or []
+except Exception:
+    print("UNANSWERED — the status body does not parse", file=sys.stderr); sys.exit(2)
+rows = [m for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)]
+if want:
+    hit = [m for m in rows if m["id"] == want]
+    if not hit:
+        print(f"state: no such model {want}", file=sys.stderr); sys.exit(1)
+    rows = hit
+found = False
+for m in rows:
+    found = True
+    state = "loaded" if m.get("loaded") else "unloaded"
+    line = f"{m['id']}  {state}"
+    if m.get("is_loading"):
+        line += "  (is_loading)"
+    print(line)
+sys.exit(0 if found else 1)
+PYEOF
+    rc=$?
+    rm -f "$body"
+    return $rc
+}
+
 do_status() {
     local pid ids rc more
     pid=$(lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1)
@@ -240,6 +414,25 @@ case "$cmd" in
         [ $# -le 1 ] || die "$cmd takes at most a PORT"
         [ $# -eq 1 ] && PORT=$1
         ;;
+    unload|load)
+        # PORT-first, the family's shape (status [PORT], served_model [PORT]):
+        # an optional PORT, then the MODEL. A lone arg is the PORT (the family
+        # reads a bare number as a port) with no MODEL — a call error, named in
+        # the verb, never a route hit with the port as the model.
+        [ $# -le 2 ] || die "$cmd takes [PORT] MODEL"
+        if [ $# -eq 2 ]; then PORT=$1; ARG_MODEL=$2
+        elif [ $# -eq 1 ]; then PORT=$1   # a bare arg is a port; MODEL stays empty
+        fi
+        ;;
+    state)
+        # [PORT] [MODEL] — at most two; the MODEL is optional (state reads the
+        # whole server's status when no model is named).
+        [ $# -le 2 ] || die "state takes [PORT] [MODEL]"
+        if [ $# -eq 2 ]; then PORT=$1; ARG_MODEL=$2
+        elif [ $# -eq 1 ]; then
+            case $1 in (*[!0-9]*|'') ARG_MODEL=$1 ;; (*) PORT=$1 ;; esac
+        fi
+        ;;
     key)
         ;;
     *)
@@ -253,5 +446,8 @@ case "$cmd" in
     stop) do_stop ;;
     restart) do_restart ;;
     served_model) do_served_model ;;
+    unload) do_unload "${ARG_MODEL:-}" ;;
+    load) do_load "${ARG_MODEL:-}" ;;
+    state) do_state "${ARG_MODEL:-}" ;;
     key) do_key "$@" ;;
 esac

@@ -5,6 +5,6 @@
   "license": "UNLICENSED",
   "description": "omlx family ctl for the pibar loop: up/stop/restart/status over native omlx, key resolved via engine-key, never minted",
   "scripts": {
-    "test": "for f in tests/verbs.sh tests/status.sh tests/key.sh tests/served-model.sh; do sh \"$f\" || exit 1; done"
+    "test": "for f in tests/verbs.sh tests/status.sh tests/key.sh tests/served-model.sh tests/tier2-verbs.sh; do sh \"$f\" || exit 1; done"
   }
 }
