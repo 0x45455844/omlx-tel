@@ -159,9 +159,9 @@ def read_json(path: Path) -> dict:
 
 
 def wired_rows(port: int) -> list[dict]:
-    """The engine's rows in pi's models.json — the wired set. Provider by
-    name, else by the loopback port; rows carry the id and the contextWindow
-    currently recorded."""
+    """The engine's rows in pi's models.json — the wired set. The provider
+    is found by name, else by the loopback port; rows carry the id and the
+    contextWindow currently recorded."""
     agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR")
                      or Path.home() / ".pi" / "agent")
     config = read_json(agent_dir / "models.json")

@@ -65,6 +65,19 @@ V "$scratch/mut" omlx >/dev/null 2>&1 \
     && bad "a missing total_cached_tokens passed" \
     || ok "cache_reused_tokens with its source deleted: red"
 
+echo "== a non-numeric mapped value turns the validator red =="
+rm -rf "$scratch/mut3"; cp -R "$repo/fixtures" "$scratch/mut3"
+python3 - "$scratch/mut3/omlx_api_status.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["total_cached_tokens"] = None   # the fixture parses, but the value is not a number
+json.dump(d, open(p, "w"))
+PY
+V "$scratch/mut3" omlx >/dev/null 2>&1 \
+    && bad "a null mapped value passed the numeric claim" \
+    || ok "cache_reused_tokens resolving to null: red"
+
 echo "== a dropped mapping turns the validator red =="
 cat >"$scratch/drop.py" <<'PY'
 import importlib.util, sys

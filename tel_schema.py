@@ -173,9 +173,17 @@ def check(engine: str, root: Path = HERE) -> list[str]:
                         f"move the field off ABSENT")
             continue
         try:
-            _resolve(fixtures[config["primary"]], spec)
+            value, _description = _resolve(fixtures[config["primary"]], spec)
         except LookupError as error:
             findings.append(f"{engine}.{name}: does not resolve on {config['primary']} ({error})")
+            continue
+        # The claim above is enforced here: a mapped field resolves to a
+        # NUMBER, or the field is ABSENT — a fixture that parses but carries
+        # null or a string in a mapped path fails, it does not pass as green.
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            findings.append(
+                f"{engine}.{name}: resolves to {value!r} on {config['primary']} — "
+                "not a number; the spine counts numbers, or declares ABSENT")
     return findings
 
 

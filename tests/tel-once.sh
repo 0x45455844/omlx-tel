@@ -14,11 +14,9 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(dirname -- "$here")
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/omlx-tel-test.XXXXXX")
 FAKE_PID=""
-FAKE2_PID=""
 
 cleanup() {
     [ -n "$FAKE_PID" ] && kill "$FAKE_PID" 2>/dev/null
-    [ -n "$FAKE2_PID" ] && kill "$FAKE2_PID" 2>/dev/null
     rm -rf "$scratch"
 }
 trap cleanup EXIT INT TERM
@@ -159,17 +157,18 @@ else
 fi
 
 echo "== a key that is not the server's is refused =="
+# The up-path fake is done by here: kill it BEFORE the reassignment below —
+# a start_fake that overwrites FAKE_PID orphans the process it replaced.
+kill "$FAKE_PID" 2>/dev/null; FAKE_PID=""
 start_fake sk-wrong-key
-FAKE2_PID=$FAKE_PID
 out=$(run_tel "$FAKE_PORT" --once 2>&1); rc=$?
 [ $rc -eq 1 ] && grep -q "app key is not the server's key" <<< "$out" \
     || bad "a refused key did not exit 1 naming the cause: rc=$rc $out"
-kill "$FAKE2_PID" 2>/dev/null; FAKE2_PID=""
+kill "$FAKE_PID" 2>/dev/null; FAKE_PID=""
 [ $rc -eq 1 ] && ok "refused key: exit 1, named"
 
 echo "== the down path renders from the ledger, and --json says so =="
-kill "$FAKE_PID" 2>/dev/null; FAKE_PID=""
-out=$(run_tel "$FAKE_PORT" --once 2>&1); rc=$?
+out=$(run_tel "$FAKE_PORT" --once 2>&1); rc=$?   # nothing listens on the refused key's port — the clean down
 [ $rc -eq 0 ] || bad "down --once exited $rc: $out"
 grep -q "not running (no listener)" <<< "$out" \
     || bad "the residency verdict is missing: $out"
