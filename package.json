@@ -1,10 +1,10 @@
 {
   "name": "omlx-tel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "UNLICENSED",
-  "description": "omlx family ctl for the pibar loop: up/stop/restart/status over native omlx, key resolved via engine-key, never minted",
+  "description": "omlx family trio for the pibar loop: up starts and loads, ctl commands over the native CLI and the server's own routes, tel reports residency and the ledger — offline gates against fakes",
   "scripts": {
-    "test": "for f in tests/verbs.sh tests/status.sh tests/key.sh tests/served-model.sh tests/tier2-verbs.sh; do sh \"$f\" || exit 1; done"
+    "test": "bash tests/run-all.sh"
   }
 }

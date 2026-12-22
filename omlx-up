@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""omlx-up: start the OMLX server and bring a model up on it.
+
+  omlx-up                     on a terminal: the menu — pick from this box's
+                              models.list (next to this script, gitignored),
+                              [1] the default, or paste a served id
+                              (org/folder names included). No tty: the first
+                              menu entry — never a silent guess.
+  omlx-up --model ID          start that id (wins over the menu)
+  MODEL=ID omlx-up            the cold-start contract's declaration (pibar's
+                              `omlx-ctl up <port>` shape answers over MODEL=);
+                              an exported OMLX_MODEL= answers over --model, and
+                              MODEL= over OMLX_MODEL= — the env is this run's
+                              strongest ask
+  omlx-up --wait 900          seconds to wait for the server's health and the
+                              model's weights (default 600; a 95B load from
+                              SSD takes minutes)
+
+An entry is LOCAL AND WIRED — a folder on disk (level 1, or an org folder's
+child, under one of the engine's declared model_dirs) AND a row in pi's
+models.json — and both legs qualify a new model. A pick that is not both dies
+naming the missing leg: the folder names the model_dirs it looked in, the row
+names the provider it looked in.
+
+The launch: the managed server is the family's shape — a dead port gets the
+native `omlx start` ($OMLX_BIN, then PATH, then ~/.omlx/bin/omlx;
+OMLX_START_TIMEOUT rides the native --timeout), a live port is kept (OMLX
+serves dynamically and multi-model: up adds to the pool, it never refuses a
+second model), and the model's weights come up over the server's own load
+route through the sibling omlx-ctl, polled until the status says loaded. The
+launch/stop transition takes an exclusive flock, so two callers cannot
+interleave into a half-started server.
+
+The window is the engine's own declaration — this repo writes no engine file.
+The served window (GET /v1/models/status's max_context_window for the served
+id) is written into pi's models.json contextWindow: the row-write of the
+engines.md Context window ruling, the flow unidirectional — up writes the
+served truth, the engine never reads a pi file to aim itself. A served window
+the server does not report leaves the row alone, and says so. A served id no
+row names is a note, never a new row (qualification already refused that pick).
+
+The port is the engine's declaration too: $PORT, then settings.json's server
+block, then 8000. There is no --port and no --foreground: `omlx serve` is the
+tinkerer's door, and this repo runs the managed server.
+
+Exit: 0 the model is loaded and the row-write landed (or noted); 1 any leg
+failed, naming which.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from contextlib import suppress
+from pathlib import Path
+from urllib.parse import urlparse
+
+PROG = "omlx-up"
+
+
+def die(msg: str) -> "None":
+    print(f"{PROG}: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---- the box: base path, port, menu ------------------------------------------
+
+def base_path() -> Path:
+    """The engine's data root, resolved the way the engine resolves it:
+    $OMLX_BASE_PATH (the suite's seam), then the macOS app's bootstrap file,
+    then ~/.omlx."""
+    env = os.environ.get("OMLX_BASE_PATH")
+    if env:
+        return Path(env).expanduser()
+    bootstrap = Path.home() / "Library" / "Application Support" / "oMLX" / "base-path"
+    try:
+        value = bootstrap.read_text().strip()
+        if value:
+            return Path(value).expanduser()
+    except OSError:
+        pass
+    return Path.home() / ".omlx"
+
+
+def read_settings() -> dict:
+    try:
+        value = json.loads((base_path() / "settings.json").read_text())
+        return value if isinstance(value, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def model_dirs() -> list[Path]:
+    """Where the engine looks for models — its own declaration. An empty
+    declaration means the engine's default folder."""
+    declared = read_settings().get("model", {}).get("model_dirs") or []
+    dirs = [Path(d).expanduser() for d in declared if isinstance(d, str) and d]
+    return dirs or [base_path() / "models"]
+
+
+def resolve_port() -> int:
+    """$PORT (this run's ask), then settings.json's server block (the
+    engine's declaration), then 8000."""
+    env = os.environ.get("PORT")
+    if env:
+        return int(env)
+    port = read_settings().get("server", {}).get("port")
+    if isinstance(port, int) and port > 0:
+        return port
+    return 8000
+
+
+def menu_entries(repo: Path) -> list[tuple[str, str]]:
+    """models.list (gitignored, beside the scripts): `alias | label` per line,
+    blank lines and # comments skipped. The menu is per-box — hardware differs
+    — and the FIRST entry is the box default for the non-interactive start.
+    OMLX keeps its models in the engine's own store, so there is no ctx
+    column to read: the served window is the engine's declaration, and a
+    third column on a line is advisory only, never a knob this repo writes."""
+    menu = repo / "models.list"
+    if not menu.exists():
+        return []
+    entries = []
+    for raw in menu.read_text().splitlines():
+        entry = raw.split("#", 1)[0].strip()
+        if not entry:
+            continue
+        parts = [part.strip() for part in entry.split("|")]
+        entries.append((parts[0], parts[1] if len(parts) > 1 else ""))
+    return entries
+
+
+def pick_model(entries: list[tuple[str, str]]) -> str:
+    """On an interactive tty: the numbered menu, [1] the default, a pasted
+    served id passes through (the qualification gate judges it), anything
+    else dies with the reason."""
+    print(f"{PROG}: which model?")
+    if entries:
+        for i, (alias, label) in enumerate(entries, 1):
+            print(f"  {i}) {alias:<48} {label}")
+    else:
+        print("  (no models.list yet — nothing to start.)")
+        print(f"   Copy models.list.example to models.list beside {PROG}"
+              " and edit: hardware differs per box.")
+        raise SystemExit(f"{PROG}: no model declared and no menu to pick from")
+    try:
+        pick = input(f"{PROG}: choice [1], or paste a served id: ").strip()
+    except EOFError:
+        pick = ""
+    if not pick:
+        return entries[0][0]
+    if pick.isdigit():
+        n = int(pick)
+        if 1 <= n <= len(entries):
+            return entries[n - 1][0]
+        raise SystemExit(f"{PROG}: no such choice: '{pick}' "
+                         f"(list has {len(entries)} entries; or paste a served id)")
+    return pick
+
+
+# ---- the two legs: local and wired --------------------------------------------
+
+def has_weights_folder(alias: str) -> bool:
+    """Level 1 (a model folder itself) or level 2 (an org folder's child) —
+    the two shapes the engine's discovery registers, each keyed by the bare
+    folder name. config.json is what makes a folder a model."""
+    for root in model_dirs():
+        for candidate in (root / alias, *sorted(root.glob(f"*/{alias}"))):
+            if (candidate / "config.json").is_file():
+                return True
+    return False
+
+
+def agent_models_path() -> Path:
+    agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR")
+                     or Path.home() / ".pi" / "agent")
+    return agent_dir / "models.json"
+
+
+def omlx_provider(config: dict, port: int) -> dict | None:
+    """The engine's provider: by name, else by the loopback port — a port
+    number says nothing about which machine, so the fallback matches a
+    local baseUrl ending in the port only."""
+    providers = config.get("providers", {})
+    provider = providers.get("OMLX")
+    if provider is not None:
+        return provider
+    return next((p for p in providers.values()
+                 if (urlparse(str(p.get("baseUrl", ""))).hostname or "").lower()
+                 in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+                 and str(p.get("baseUrl", "")).rstrip("/").endswith(
+                     (f":{port}", f":{port}/v1"))), None)
+
+
+def wired_row(alias: str, port: int) -> dict | None:
+    """The engine's row in pi's models.json, or None."""
+    path = agent_models_path()
+    try:
+        config = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    provider = omlx_provider(config, port)
+    if not provider:
+        return None
+    return next((m for m in provider.get("models", [])
+                 if isinstance(m, dict) and m.get("id") == alias), None)
+
+
+def qualify(alias: str, port: int) -> None:
+    """Local AND wired, or death naming the missing leg (dykzei's ruling:
+    both legs qualify a new model; a pick that carries only one is refused
+    with the reason, never started half-way)."""
+    if not has_weights_folder(alias):
+        looked = ", ".join(str(d) for d in model_dirs())
+        die(f"'{alias}' is not local: no folder by that name (holding a "
+            f"config.json) under {looked} — the engine's model_dirs. "
+            "Download it there first; omlx-up starts what is on disk.")
+    if wired_row(alias, port) is None:
+        die(f"'{alias}' is not wired: pi's models.json names no row for it "
+            f"under the OMLX provider — wire the row by hand (id, input, "
+            "sampling); up writes only its contextWindow, never a new row.")
+
+
+# ---- the server's routes -------------------------------------------------------
+
+def api_key() -> str | None:
+    """The app key through the family's resolver — $ENGINE_KEY_BIN, then
+    PATH, then ~/.local/bin/engine-key. None when the resolver is absent:
+    a box without a key store serves without one, and the routes answer."""
+    binary = os.environ.get("ENGINE_KEY_BIN") or shutil.which("engine-key") \
+        or str(Path.home() / ".local" / "bin" / "engine-key")
+    if not Path(binary).exists() and shutil.which(binary) is None:
+        return None
+    try:
+        proc = subprocess.run([binary, "show", "OMLX"],
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def status_get(port: int, path: str, timeout: float = 5.0):
+    """One keyed GET; the parsed body, or an exception class name for the
+    caller to judge (refused / dead / the engine's own error)."""
+    key = api_key()
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                     headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return {"__verdict__": "refused", "code": exc.code}
+        return {"__verdict__": "error", "code": exc.code}
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, ConnectionRefusedError):
+            return {"__verdict__": "dead"}
+        return {"__verdict__": "error", "error": str(exc)}
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"__verdict__": "error", "error": str(exc)}
+
+
+def model_status_row(port: int, alias: str) -> dict | None:
+    """The served id's row on /v1/models/status (residency + the window),
+    or None when the server lists no such model."""
+    body = status_get(port, "/v1/models/status")
+    if not isinstance(body, dict) or body.get("__verdict__"):
+        return None
+    for row in body.get("models") or []:
+        if isinstance(row, dict) and row.get("id") == alias:
+            return row
+    return None
+
+
+# ---- the launch -----------------------------------------------------------------
+
+def native_binary() -> str:
+    """The engine's own door: $OMLX_BIN, then PATH, then ~/.omlx/bin/omlx —
+    the ctl's resolution, mirrored so both doors start the same binary."""
+    env = os.environ.get("OMLX_BIN")
+    if env:
+        return env
+    found = shutil.which("omlx")
+    if found:
+        return found
+    return str(Path.home() / ".omlx" / "bin" / "omlx")
+
+
+def sibling_ctl() -> str:
+    """The sibling omlx-ctl: the repo keeps its scripts beside each other and
+    the symlink in ~/.local/bin resolves back, so this script's own directory
+    wins — a stale omlx-ctl elsewhere on PATH must not shadow the pair.
+    PATH is the fallback only."""
+    sibling = Path(__file__).resolve().parent / "omlx-ctl"
+    if sibling.exists():
+        return str(sibling)
+    found = shutil.which("omlx-ctl")
+    if found:
+        return found
+    die("no omlx-ctl beside this script or on PATH — run setup.sh")
+
+
+def start_server(port: int, wait: float) -> None:
+    """A dead port gets the native start; the wait loop then holds until the
+    status route answers (start waits for health itself unless told not to —
+    the poll is the second guard, not the first)."""
+    probe = status_get(port, "/api/status", timeout=2.0)
+    verdict = probe.get("__verdict__")
+    if verdict == "refused":
+        die(f":{port} answers but refuses the key — the app key is not "
+            "the server's key")
+    if verdict != "dead":
+        return  # live (or answering something that is not ours): kept
+    cmd = [native_binary(), "start"]
+    timeout = os.environ.get("OMLX_START_TIMEOUT")
+    if timeout:
+        cmd += ["--timeout", timeout]
+    print(f"{PROG}: no server on :{port} — starting the managed server")
+    proc = subprocess.run(cmd)
+    if proc.returncode != 0:
+        die(f"native omlx start failed (rc={proc.returncode}) — the server "
+            "was not started, the model was not loaded")
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        probe = status_get(port, "/api/status", timeout=2.0)
+        if "__verdict__" not in probe:
+            return
+        if probe["__verdict__"] == "refused":
+            die(f":{port} answers but refuses the key — the app key is not "
+                "the server's key")
+        time.sleep(2.0)
+    die(f"the server did not answer :{port} within {wait:.0f}s — "
+        f"watch it by hand: omlx-tel")
+
+
+def ensure_loaded(port: int, alias: str, wait: float) -> None:
+    """The weights come up over the server's own load route, through the
+    sibling ctl — the family's verbs live there, this repo does not reimplement
+    them. The ctl's request has its own timeout; a load longer than that is
+    still the server's work, so the poll — not the ctl's exit — is the verdict:
+    the status says loaded, or the deadline says no."""
+    row = model_status_row(port, alias)
+    if row is None:
+        # The server lists no such model: the folder is on disk but discovery
+        # has not seen it (the server predates the folder, most likely).
+        die(f"the server on :{port} lists no '{alias}' — the folder is on "
+            "disk but discovery has not seen it; restart the server "
+            "(omlx-ctl restart) so it re-scans the model dirs")
+    if row.get("loaded"):
+        return
+    print(f"{PROG}: '{alias}' is not loaded — bringing the weights up")
+    ctl = subprocess.run([sibling_ctl(), "load", str(port), alias])
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        row = model_status_row(port, alias)
+        if row is not None and row.get("loaded"):
+            return
+        if row is None:
+            die(f"'{alias}' vanished from the server's status mid-load")
+        time.sleep(2.0)
+    state = "still loading" if row.get("is_loading") else "not loaded"
+    die(f"'{alias}' {state} after {wait:.0f}s (load leg rc={ctl.returncode}) "
+        "— watch it: omlx-tel")
+
+
+# ---- the row-write ----------------------------------------------------------------
+
+def write_served_window(port: int, alias: str, context_tokens: int) -> str:
+    """The row-write: the window the engine just served lands in pi's
+    models.json, so pi's compaction threshold never disagrees with the
+    engine's cap (engines.md § Context window — the flow is unidirectional:
+    up writes, the engine never reads a pi file to aim itself). The writer:
+    flock the directory, find the provider by name then by the loopback port,
+    update the ONE row that names the served id, build-then-swap through a
+    temp file with a one-shot .bak. Touch NOTHING when the row already
+    agrees — models.json is tracked on this box, and a launch must not churn
+    it. A served id no row names is a note, never a new row."""
+    path = agent_models_path()
+    if not path.exists():
+        return f"models.json: none at {path} — row not written"
+    lock_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        config = json.loads(path.read_text())
+        provider = omlx_provider(config, port)
+        if provider is None:
+            return f"models.json: no provider for :{port} — row not written"
+        row = next((m for m in provider.get("models", [])
+                    if m.get("id") == alias), None)
+        if row is None:
+            return (f"models.json: no row for '{alias}' on :{port} — "
+                    "wire the row by hand, contextWindow not written")
+        if row.get("contextWindow") == context_tokens:
+            return f"models.json: '{alias}' already at {context_tokens} — untouched"
+        old = row.get("contextWindow")
+        row["contextWindow"] = context_tokens
+        # Build the new file first and validate it; only then swap, so a
+        # failure can never leave the original without its replacement.
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
+        try:
+            with os.fdopen(fd, "w") as out:
+                json.dump(config, out, indent=2)
+                out.write("\n")
+            os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+            json.loads(Path(tmp).read_text())
+            backup = path.with_suffix(path.suffix + ".bak")
+            if not backup.exists():
+                os.replace(path, backup)
+            os.replace(tmp, path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp)
+        return f"models.json: '{alias}' contextWindow {old} -> {context_tokens}"
+    finally:
+        os.close(lock_fd)
+
+
+# ---- main ---------------------------------------------------------------------------
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Start the OMLX server and bring a model up on it.")
+    parser.add_argument("--model", default=None,
+                        help="served id (an exported MODEL/OMLX_MODEL wins "
+                             "over this; unset: the models.list menu on a "
+                             "terminal, else its first entry)")
+    parser.add_argument("--wait", type=float, default=600,
+                        help="seconds to wait for health and the weights")
+    args = parser.parse_args()
+
+    repo = Path(__file__).resolve().parent
+    port = resolve_port()
+
+    # The precedence: MODEL (the cold-start contract's declaration), then
+    # OMLX_MODEL (this family's own env spelling), then --model, then — on a
+    # terminal — the menu from this box's models.list; no tty (a script, an
+    # agent, CI) takes the box default deterministically: the first menu
+    # entry. Never a silent guess at a model this box never downloaded.
+    entries = menu_entries(repo)
+    box_default = entries[0][0] if entries else ""
+    model = (os.environ.get("MODEL") or os.environ.get("OMLX_MODEL")
+             or args.model or "")
+    if not model:
+        model = pick_model(entries) if sys.stdin.isatty() else box_default
+    if not model:
+        die("no model declared (MODEL=/OMLX_MODEL=/--model) and no models.list "
+            "to take a first entry from")
+
+    qualify(model, port)
+
+    # The launch/stop transition is exclusive (the family's launch hygiene):
+    # two ups racing one server cannot interleave into a half-start.
+    lock_path = base_path() / "omlx-up.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        start_server(port, args.wait)
+        ensure_loaded(port, model, args.wait)
+
+        row = model_status_row(port, model) or {}
+        served = row.get("max_context_window")
+        print(f"{PROG}: ready — http://127.0.0.1:{port} (model {model}, loaded)")
+        print(f"  curl:  http://127.0.0.1:{port}/v1/chat/completions")
+        print(f"  pi:    base URL http://127.0.0.1:{port}/v1, model {model}")
+        print(f"  watch: omlx-tel   ·   stop: omlx-ctl stop")
+
+        # The row-write: the server has answered the served window — land it
+        # in pi's models.json. The launch has already succeeded: a write that
+        # cannot happen is a loud note, never a failure of the up.
+        if not isinstance(served, int) or served <= 0:
+            print(f"{PROG}: models.json: the server reports no window for "
+                  f"'{model}' — row untouched", file=sys.stderr)
+        else:
+            try:
+                print(f"{PROG}: " + write_served_window(port, model, served))
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"{PROG}: models.json write failed ({exc})"
+                      " — row untouched", file=sys.stderr)
+        return 0
+    finally:
+        os.close(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

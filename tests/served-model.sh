@@ -1,3 +1,4 @@
+#!/bin/sh
 # The three verdicts lib/port.py's table reads — id / refused / unanswered —
 # in splash-ctl's reference shape: exit 0 with the id on stdout, exit 1
 # REFUSED, exit 2 UNANSWERED. The mislabel hazard is pinned too: a body that

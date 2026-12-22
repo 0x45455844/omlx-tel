@@ -1,3 +1,4 @@
+#!/bin/sh
 # Gate claim: `status` on a down port answers not-running and resolves no
 # START — no native verb is shelled, ever, from a read. Plus the pibar
 # contract: the READY / loading / "not running" sentences and the `pid` line

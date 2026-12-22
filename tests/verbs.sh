@@ -1,3 +1,4 @@
+#!/bin/sh
 # Gate claim: each verb maps to the native one — up -> `omlx start`,
 # stop -> `omlx stop`, restart -> `omlx restart` — and MODEL=/PORT are
 # honored: PORT reaches the reads, and a MODEL= that the engine does not

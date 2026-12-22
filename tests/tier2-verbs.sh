@@ -1,3 +1,4 @@
+#!/bin/sh
 # Gate claim: the tier-2 verbs drive the server's own model routes —
 # `unload` POSTs /v1/models/{id}/unload, `load` POSTs /v1/models/{id}/load,
 # `state` reads GET /v1/models/status — over the app key, never the native

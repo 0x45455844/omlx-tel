@@ -1,0 +1,26 @@
+{
+  "total_prompt_tokens": 2158265,
+  "total_completion_tokens": 23635,
+  "total_cached_tokens": 1927063,
+  "total_requests": 107,
+  "total_prefill_duration": 230.36778341183526,
+  "total_generation_duration": 478.8746149182916,
+  "per_model": {
+    "Concise-NemoChonk-Nano-95B-A7B-Derisked-MLX-oQ4e-mtp": {
+      "prompt_tokens": 1350943,
+      "completion_tokens": 11722,
+      "cached_tokens": 1247216,
+      "requests": 43,
+      "prefill_duration": 54.324359087011544,
+      "generation_duration": 143.07014008300757
+    },
+    "Muse-Glimmer-1.5-30B-Uncensored-oQ8e": {
+      "prompt_tokens": 573719,
+      "completion_tokens": 8479,
+      "cached_tokens": 495591,
+      "requests": 25,
+      "prefill_duration": 141.9325842059843,
+      "generation_duration": 286.2523674169788
+    }
+  }
+}

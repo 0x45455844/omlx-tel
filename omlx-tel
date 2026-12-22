@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""omlx-tel: live telemetry for the OMLX server.
+
+Reads the server's OWN status routes — GET /api/status (the loaded set, the
+request/queue counts, the lifetime token totals, the average rates, the memory
+pair) and GET /v1/models/status (per-model residency and the window served) —
+over the app key (`engine-key show OMLX`, resolved, never minted), and renders
+a compact dashboard:
+  - state: models loaded/discovered, active/waiting requests, uptime
+  - memory: used / ceiling
+  - rates: average prefill and generation tok/s (lifetime averages — the
+    surface carries no in-flight rate, and the schema says so)
+  - models: one line per wired model (a row in pi's models.json) and per
+    loaded model: residency, the window served, the per-model sampling the
+    engine's settings store carries, and the lifetime ledger's numbers for it
+  - the common schema block: tel_schema.py's spine through to_common, the
+    same map the validator pins — this repo carries its own copy
+
+When the server is DOWN the dashboard does not die: the engine's own ledger
+(~/.omlx/stats.json) keeps counting while it sleeps, and omlx-tel renders the
+residency verdict plus the ledger's lifetime totals through the same adapter
+— the mirrored fields resolve, the rest read ?.
+
+The base path follows the engine's own resolution: $OMLX_BASE_PATH, then the
+macOS app's bootstrap file, then ~/.omlx. The port: $PORT, then the server
+block of settings.json (the engine's declaration), then 8000.
+
+Exit: 0 a report rendered (up OR cleanly down); 1 the key was refused, the
+port answered something that is not the status route, or --json found no
+server to dump.
+
+Usage:
+  omlx-tel              live dashboard, refresh every 1.0s (Ctrl+C quits)
+  omlx-tel [PORT]       a specific port (default: $PORT, then settings.json)
+  omlx-tel --once       single snapshot, then exit
+  omlx-tel --interval 5 slower refresh
+  omlx-tel --json       the raw /api/status JSON once and exit
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+# tel_schema.py ships beside this script in the repo; the symlink in
+# ~/.local/bin resolves back to it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tel_schema
+
+STOP = {"stop": False}
+
+
+def _stop(signum, frame):
+    STOP["stop"] = True
+
+
+# ---- the surfaces ------------------------------------------------------------
+
+def base_path() -> Path:
+    """The engine's data root, resolved the way the engine resolves it:
+    $OMLX_BASE_PATH (the suite's seam), then the macOS app's bootstrap file,
+    then ~/.omlx."""
+    env = os.environ.get("OMLX_BASE_PATH")
+    if env:
+        return Path(env).expanduser()
+    bootstrap = Path.home() / "Library" / "Application Support" / "oMLX" / "base-path"
+    try:
+        value = bootstrap.read_text().strip()
+        if value:
+            return Path(value).expanduser()
+    except OSError:
+        pass
+    return Path.home() / ".omlx"
+
+
+def resolve_port(explicit: str | None) -> int:
+    """$PORT (this run's ask), then settings.json's server block (the
+    engine's own declaration), then 8000."""
+    if explicit:
+        return int(explicit)
+    env = os.environ.get("PORT")
+    if env:
+        return int(env)
+    settings = base_path() / "settings.json"
+    try:
+        port = json.loads(settings.read_text()).get("server", {}).get("port")
+        if isinstance(port, int) and port > 0:
+            return port
+    except (OSError, json.JSONDecodeError, AttributeError):
+        pass
+    return 8000
+
+
+def api_key() -> str:
+    """The app key through the family's resolver — $ENGINE_KEY_BIN, then
+    PATH, then ~/.local/bin/engine-key. Never minted: a reader that could
+    create the key would hand a client a key the server never saw."""
+    binary = os.environ.get("ENGINE_KEY_BIN") or shutil.which("engine-key") \
+        or str(Path.home() / ".local" / "bin" / "engine-key")
+    try:
+        proc = subprocess.run([binary, "show", "OMLX"],
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"omlx-tel: the key resolver could not run ({exc})")
+    if proc.returncode != 0:
+        raise SystemExit("omlx-tel: the key resolver refused "
+                         f"(engine-key show OMLX, rc={proc.returncode})")
+    key = proc.stdout.strip()
+    if not key:
+        raise SystemExit("omlx-tel: the key resolver answered nothing")
+    return key
+
+
+class Refused(Exception):
+    """The port answered, but not with our key (401/403)."""
+
+
+class NotRunning(Exception):
+    """Nothing answered the connection (a clean down)."""
+
+
+def get(port: int, path: str, key: str, timeout: float = 3.0):
+    """One keyed GET; returns the parsed JSON body. A refused connection is
+    NotRunning; a wrong key is Refused; anything else is the surface's own
+    error, raised as-is."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        headers={"Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise Refused(f":{port} answered HTTP {exc.code}") from exc
+        raise
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, ConnectionRefusedError):
+            raise NotRunning(f":{port} refused the connection") from exc
+        raise
+
+
+def read_json(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text())
+        return value if isinstance(value, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def wired_rows(port: int) -> list[dict]:
+    """The engine's rows in pi's models.json — the wired set. Provider by
+    name, else by the loopback port; rows carry the id and the contextWindow
+    currently recorded."""
+    agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR")
+                     or Path.home() / ".pi" / "agent")
+    config = read_json(agent_dir / "models.json")
+    providers = config.get("providers", {})
+    provider = providers.get("OMLX")
+    if provider is None:
+        provider = next((p for p in providers.values()
+                         if (urlparse(str(p.get("baseUrl", ""))).hostname or "").lower()
+                         in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+                         and str(p.get("baseUrl", "")).rstrip("/").endswith(
+                             (f":{port}", f":{port}/v1"))), None)
+    if not provider:
+        return []
+    return [m for m in provider.get("models", [])
+            if isinstance(m, dict) and isinstance(m.get("id"), str)]
+
+
+# ---- rendering ---------------------------------------------------------------
+
+def gb(nbytes) -> str:
+    if not isinstance(nbytes, (int, float)) or isinstance(nbytes, bool):
+        return "?"
+    return f"{nbytes / 2**30:.2f} G"
+
+
+def num(value, fmt: str = "{}") -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return fmt.format(value)
+    return "?"
+
+
+def uptime(seconds) -> str:
+    if not isinstance(seconds, (int, float)) or seconds <= 0:
+        return "?"
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes = rest // 60
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{rest % 60:02d}s"
+
+
+def sampling_line(settings: dict) -> str:
+    """The per-model sampling the engine's settings store carries — the
+    inversion surface, read-only here. No entry: the engine's own defaults."""
+    if not settings:
+        return "sampling: engine defaults"
+    parts = []
+    for key, name in (("temperature", "temp"), ("top_p", "top_p"), ("top_k", "top_k"),
+                      ("min_p", "min_p")):
+        value = settings.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            parts.append(f"{name} {value}")
+    for key, name in (("mtp_enabled", "mtp"), ("thinking_budget_enabled", "think")):
+        value = settings.get(key)
+        if isinstance(value, bool):
+            parts.append(f"{name} {'on' if value else 'off'}")
+    window = settings.get("max_context_window")
+    if isinstance(window, int) and window > 0:
+        parts.append(f"declared window {window}")
+    return "sampling: " + (" · ".join(parts) if parts else "engine defaults")
+
+
+def model_line(model_id: str, residency: dict | None, served_window,
+               row_window, stats_entry: dict | None, settings: dict,
+               wired: bool) -> str:
+    """One model: residency first, then the window served against the row's
+    recorded one (a mismatch is drift the row-write exists to prevent — say
+    it), then the sampling and the ledger's numbers."""
+    if residency is None:
+        state = "not listed by the server"
+    elif residency.get("is_loading"):
+        state = "loading"
+    else:
+        state = "loaded" if residency.get("loaded") else "unloaded"
+    window = num(served_window) if served_window is not None else "native"
+    if row_window is not None and row_window != served_window:
+        window += f" (row {num(row_window)})"
+    marks = [] if wired else ["not wired in models.json"]
+    if stats_entry:
+        completion = stats_entry.get("completion_tokens")
+        duration = stats_entry.get("generation_duration")
+        if isinstance(completion, (int, float)) and isinstance(duration, (int, float)) \
+                and duration > 0:
+            marks.append(f"{num(stats_entry.get('requests'))} req · "
+                         f"{num(completion)} tok · {completion / duration:.1f} tok/s")
+        else:
+            marks.append(f"{num(stats_entry.get('requests'))} req")
+    tail = (" — " + ", ".join(marks)) if marks else ""
+    return (f"  {model_id}\n      {state} · window {window} · "
+            f"{sampling_line(settings)}{tail}")
+
+
+def render_up(status: dict, model_status: dict, stats: dict,
+              settings_models: dict, rows: list[dict]) -> str:
+    loaded = status.get("loaded_models") or []
+    out = [
+        f"== omlx · v{num(status.get('version'))} · "
+        f"{num(status.get('models_loaded'))}/{num(status.get('models_discovered'))} loaded"
+        f" · up {uptime(status.get('uptime_seconds'))}",
+        f"memory   {gb(status.get('model_memory_used'))} / "
+        f"{gb(status.get('model_memory_max'))} (ceiling)",
+        f"requests {num(status.get('active_requests'))} active · "
+        f"{num(status.get('waiting_requests'))} waiting · "
+        f"{num(status.get('total_requests'))} lifetime · "
+        f"cache {num(status.get('cache_efficiency'), '{:.1f}')}%",
+        f"rates    prefill {num(status.get('avg_prefill_tps'), '{:.1f}')} tok/s · "
+        f"generation {num(status.get('avg_generation_tps'), '{:.1f}')} tok/s "
+        "(lifetime averages)",
+    ]
+    residency = {m.get("id"): m for m in (model_status.get("models") or [])
+                 if isinstance(m, dict) and isinstance(m.get("id"), str)}
+    per_model_stats = stats.get("per_model") or {}
+    wired_ids = {row.get("id") for row in rows}
+    shown: list[str] = []
+    # Wired rows first — the box's own models — then anything loaded that no
+    # row names (a model the engine serves that pi does not know: worth the
+    # screen, marked as such).
+    order = [row.get("id") for row in rows]
+    # Then anything the server says is loaded — from either route, since the
+    # two can disagree mid-load — that no row names yet (a model the engine
+    # serves that pi does not know: worth the screen, marked as such).
+    order += [m for m in loaded if m not in order]
+    order += [m.get("id") for m in (model_status.get("models") or [])
+              if isinstance(m, dict) and isinstance(m.get("id"), str)
+              and (m.get("loaded") or m.get("is_loading"))
+              and m["id"] not in order]
+    for model_id in order:
+        if not model_id:
+            continue
+        row = next((r for r in rows if r.get("id") == model_id), None)
+        shown.append(model_line(
+            model_id, residency.get(model_id),
+            (residency.get(model_id) or {}).get("max_context_window"),
+            (row or {}).get("contextWindow"),
+            per_model_stats.get(model_id),
+            settings_models.get(model_id) or {},
+            wired=model_id in wired_ids))
+    out.append("models" if shown else "models   none wired, none loaded")
+    out += shown
+    return "\n".join(out)
+
+
+def render_down(port: int, stats: dict) -> str:
+    prompt = stats.get("total_prompt_tokens")
+    cached = stats.get("total_cached_tokens")
+    share = ""
+    if isinstance(prompt, (int, float)) and prompt > 0 \
+            and isinstance(cached, (int, float)):
+        share = f" · cache {cached / prompt * 100:.1f}%"
+    return "\n".join([
+        f"== omlx · :{port} · not running (no listener)",
+        f"ledger   {num(stats.get('total_requests'))} requests · "
+        f"{num(prompt)} prompt · {num(stats.get('total_completion_tokens'))} completion · "
+        f"{num(cached)} cached{share}  (stats.json, engine down)",
+    ])
+
+
+def common_block(common: dict) -> str:
+    """The common view: the schema's field names over the adapter's values, in
+    native units. A field with no value now reads ? — for omlx the ABSENTs
+    (TTFT, hits, the completed/failed split, the draft counters) are ?s, and
+    ? is how the block says what the mapping already says."""
+    def val(name: str) -> str:
+        value = common.get(name)
+        if value is None or not isinstance(value, (int, float)) or isinstance(value, bool):
+            return "?"
+        if name.endswith("_bytes"):
+            return gb(value).strip()
+        if name.endswith("_tok_s"):
+            return f"{value:.2f} tok/s"
+        if name.endswith("_ms"):
+            return f"{value:.2f} ms"
+        return str(value)
+
+    v = {name: val(name) for name in tel_schema.FIELD_NAMES}
+    return "\n".join([
+        f"decode_tok_s {v['decode_tok_s']}  prefill_tok_s {v['prefill_tok_s']}  ttft_ms {v['ttft_ms']}",
+        f"cache_hits {v['cache_hits']}  cache_reused_tokens {v['cache_reused_tokens']} tok",
+        f"memory_current_bytes {v['memory_current_bytes']}  memory_limit_bytes {v['memory_limit_bytes']}",
+        f"queue_waiting {v['queue_waiting']}",
+        f"requests_submitted {v['requests_submitted']}  requests_completed {v['requests_completed']}"
+        f"  requests_failed {v['requests_failed']}",
+        f"decode_tokens_total {v['decode_tokens_total']} tok  drafted_tokens {v['drafted_tokens']}"
+        f"  accepted_draft_tokens {v['accepted_draft_tokens']}",
+    ])
+
+
+def render(port: int, key: str, json_mode: bool = False) -> tuple[str, bool]:
+    """One snapshot: (text, up). The up path needs both status routes; a
+    refusal on either is the key's, and says so. NotRunning is the clean
+    down: the ledger still renders."""
+    stats = read_json(base_path() / "stats.json")
+    try:
+        status = get(port, "/api/status", key)
+        model_status = get(port, "/v1/models/status", key)
+    except Refused as exc:
+        raise SystemExit(f"omlx-tel: {exc} — the app key is not the server's key")
+    except NotRunning:
+        if json_mode:
+            raise  # --json dumps the surface; a dead port is an error there
+        body = render_down(port, stats)
+        body += "\n\n== common schema\n"
+        body += common_block(tel_schema.to_common(stats))
+        return body, False
+    if json_mode:
+        return json.dumps(status, indent=2), True
+    settings = read_json(base_path() / "model_settings.json").get("models") or {}
+    body = render_up(status, model_status, stats, settings, wired_rows(port))
+    body += "\n\n== common schema\n"
+    body += common_block(tel_schema.to_common(status))
+    return body, True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="OMLX telemetry dashboard.")
+    parser.add_argument("port", nargs="?", default=None,
+                        help="port to read ($PORT, then settings.json, then 8000)")
+    parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
+    parser.add_argument("--interval", type=float, default=1.0,
+                        help="refresh seconds for the live view (default: 1.0)")
+    parser.add_argument("--json", action="store_true",
+                        help="print the raw /api/status JSON once and exit")
+    args = parser.parse_args()
+
+    port = resolve_port(args.port)
+    key = api_key()
+
+    if args.json:
+        try:
+            body, _up = render(port, key, json_mode=True)
+        except NotRunning:
+            print(f"omlx-tel: nothing on :{port} to dump", file=sys.stderr)
+            return 1
+        print(body)
+        return 0
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    while True:
+        try:
+            body, _up = render(port, key)
+        except (OSError, urllib.error.URLError, json.JSONDecodeError) as error:
+            print(f"omlx-tel: :{port}: {error}", file=sys.stderr)
+            return 1
+        if args.once:
+            print(body)
+            return 0
+        frame = time.strftime("%H:%M:%S")
+        sys.stdout.write(f"\x1b[H\x1b[J{frame}  :{port}\n{body}\n")
+        sys.stdout.flush()
+        for _ in range(int(args.interval * 10)):
+            if STOP["stop"]:
+                print()
+                return 0
+            time.sleep(0.1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

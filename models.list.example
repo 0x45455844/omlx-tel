@@ -1,0 +1,23 @@
+# omlx-tel model menu — per box, gitignored. Copy this file to models.list
+# and edit: hardware differs per box, so the menu does too.
+#
+# Format: one served id per line, `alias | label`. Blank and `#` lines are
+# comments; the FIRST entry is the box default (what `omlx-up` without a
+# declaration starts). The alias IS the served id: the folder name under one
+# of the engine's model_dirs (level 1, or an org folder's child) AND the row
+# id in pi's models.json — an entry is LOCAL AND WIRED, and both legs
+# qualify a new model. `omlx-up` refuses a pick that is not both, naming the
+# missing leg.
+#
+# There is no ctx column: OMLX keeps its models in the engine's own store,
+# so the served window is the engine's declaration. `omlx-up` reads what the
+# server reports (GET /v1/models/status's max_context_window) and writes
+# that into the models.json row — the row carries the served truth. A third
+# column on a line would be advisory only, never a knob this repo writes.
+#
+# The engine discovers what is on disk; the menu names what `omlx-up` starts.
+# A model on disk with no models.json row does not qualify: wire the row by
+# hand (id, input, sampling), then the entry joins the menu.
+
+Concise-NemoChonk-Nano-95B-A7B-Derisked-MLX-oQ4e-mtp | NemoChonk Nano 95B-A7B oQ4e + MTP — vision, the box's large coder
+Muse-Glimmer-1.5-30B-Uncensored-oQ8e | Muse Glimmer 30B oQ8e — vision, the lighter one

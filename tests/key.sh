@@ -1,3 +1,4 @@
+#!/bin/sh
 # Gate claim: `key --show` never mints — it resolves through
 # `engine-key show OMLX` and nothing else, and there is no path in this ctl
 # that writes a key file at all.
