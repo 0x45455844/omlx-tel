@@ -53,8 +53,12 @@ else bad "the schema does not name exactly one engine"
 fi
 
 echo "== a broken mapped path turns the validator red =="
-rm -rf "$scratch/mut"; cp -R "$repo/fixtures" "$scratch/mut"
-python3 - "$scratch/mut/omlx_api_status.json" <<'PY'
+# check() resolves <root>/fixtures/... — a mutation root must carry the
+# fixtures/ SUBDIRECTORY, or the validator trips on "fixture missing" first
+# and the case turns red for the wrong reason (R2-F1: a mute gate).
+rm -rf "$scratch/mut"; mkdir -p "$scratch/mut"
+cp -R "$repo/fixtures" "$scratch/mut/fixtures"
+python3 - "$scratch/mut/fixtures/omlx_api_status.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
@@ -66,8 +70,9 @@ V "$scratch/mut" omlx >/dev/null 2>&1 \
     || ok "cache_reused_tokens with its source deleted: red"
 
 echo "== a non-numeric mapped value turns the validator red =="
-rm -rf "$scratch/mut3"; cp -R "$repo/fixtures" "$scratch/mut3"
-python3 - "$scratch/mut3/omlx_api_status.json" <<'PY'
+rm -rf "$scratch/mut3"; mkdir -p "$scratch/mut3"
+cp -R "$repo/fixtures" "$scratch/mut3/fixtures"
+python3 - "$scratch/mut3/fixtures/omlx_api_status.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
@@ -93,8 +98,9 @@ python3 "$scratch/drop.py" "$repo" >/dev/null 2>&1 \
     || ok "cache_hits unmapped: red"
 
 echo "== a stale ABSENT turns the validator red =="
-rm -rf "$scratch/mut2"; cp -R "$repo/fixtures" "$scratch/mut2"
-python3 - "$scratch/mut2/omlx_api_status.json" <<'PY'
+rm -rf "$scratch/mut2"; mkdir -p "$scratch/mut2"
+cp -R "$repo/fixtures" "$scratch/mut2/fixtures"
+python3 - "$scratch/mut2/fixtures/omlx_api_status.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
