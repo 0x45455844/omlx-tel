@@ -40,7 +40,7 @@ omlx-up                    # on a terminal: the menu from models.list
                            # no tty: the first entry. MODEL= (the cold-start
                            # contract's env) answers over OMLX_MODEL=, which
                            # answers over --model
-omlx-up --model Muse-Glimmer-1.5-30B-Uncensored-oQ8e
+omlx-up --model Concise-NemoChonk-Nano-95B-A7B-Derisked-MLX-oQ4e-mtp
 omlx-up --wait 900         # a 95B load from SSD takes minutes
 omlx-ctl status [PORT]     # READY / loading / not running + the pid
 omlx-ctl served_model [PORT]   # the served id (three verdicts: id / REFUSED / UNANSWERED)
