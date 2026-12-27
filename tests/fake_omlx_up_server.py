@@ -16,9 +16,14 @@ nothing more:
                      served when unset
 
 GET /api/status          liveness (up's start leg polls it)
+GET /v1/models           the discovered set as served ids
 GET /v1/models/status    residency: loaded = the id is in the loaded set
 POST /v1/models/{id}/load   adds the id to the loaded set (404 for an
                      unknown id — the engine's own refusal)
+
+  FAKE_PRELOAD         comma-separated ids resident before any POST
+  FAKE_LOAD_FLIPS      0 = a load POST answers 200 but never flips the
+                     model (is_loading stays true) — the deadline case
 
 Starts no engine, loads no weights. Usage: fake_omlx_up_server.py PORT
 (PORT 0 binds any free port and prints the bound one on the first stdout
@@ -36,6 +41,7 @@ LOAD_RE = re.compile(r"^/v1/models/(.+)/load$")
 
 class Handler(BaseHTTPRequestHandler):
     loaded = set()          # the residency the POSTs have earned
+    loading = set()         # ids a non-flipping load left mid-load
     spec = []               # the discovered set, from FAKE_MODELS_FILE
 
     def _record(self, line):
@@ -77,11 +83,13 @@ class Handler(BaseHTTPRequestHandler):
                     "total_requests": 0, "active_requests": 0,
                     "waiting_requests": 0,
                 })
+        elif path == "/v1/models":
+            self._send(200, {"data": [{"id": entry["id"]} for entry in self.spec]})
         elif path == "/v1/models/status":
             models = [{
                 "id": entry["id"],
                 "loaded": entry["id"] in self.loaded,
-                "is_loading": False,
+                "is_loading": entry["id"] in self.loading,
                 "max_context_window": entry.get("window"),
             } for entry in self.spec]
             self._send(200, {"models": models})
@@ -97,8 +105,15 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             model_id = match.group(1)
             if any(entry["id"] == model_id for entry in self.spec):
-                self.loaded.add(model_id)
-                self._send(200, {"message": "Loaded", "model_id": model_id})
+                if os.environ.get("FAKE_LOAD_FLIPS", "1") == "0":
+                    # Answers 200 but the weights never arrive: residency
+                    # is the poll's business, not this POST's.
+                    self.loading.add(model_id)
+                    self._send(200, {"message": "Loading", "model_id": model_id})
+                else:
+                    self.loading.discard(model_id)
+                    self.loaded.add(model_id)
+                    self._send(200, {"message": "Loaded", "model_id": model_id})
             else:
                 self._send(404, {"detail": f"Model not found: {model_id}"})
         else:
@@ -112,6 +127,7 @@ def main() -> int:
     port = int(sys.argv[1])
     with open(os.environ["FAKE_MODELS_FILE"]) as models:
         Handler.spec = json.load(models)
+    Handler.loaded = {m for m in os.environ.get("FAKE_PRELOAD", "").split(",") if m}
     server = HTTPServer(("127.0.0.1", port), Handler)
     if port == 0:
         print(server.server_address[1], flush=True)

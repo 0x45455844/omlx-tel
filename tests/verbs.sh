@@ -21,10 +21,12 @@ omlx-ctl restart 8123 >/dev/null || fail "restart exited nonzero"
 grep -qx 'omlx restart' <<< "$(recorded)" || fail "restart did not shell native restart: $(recorded)"
 ok "restart maps to native restart"
 
-# MODEL= honored: the engine serves it -> up succeeds.
+# MODEL= honored: the engine serves it (and it is already loaded, so the
+# load leg has nothing to bring up) -> up succeeds.
 : > "$CALLS"
 export FAKE_LISTEN_PID=4242
 export FAKE_BODY='{"data":[{"id":"qwen3-27b-q4"},{"id":"llama-3b-q4"}]}'
+export FAKE_STATUS_BODY='{"models":[{"id":"qwen3-27b-q4","loaded":true,"is_loading":false}]}'
 MODEL=qwen3-27b-q4 omlx-ctl up 8123 >/dev/null || fail "up with a served MODEL failed"
 ok "up verifies MODEL= among the served ids"
 

@@ -9,7 +9,15 @@
 #   omlx-ctl up      [PORT]   native `omlx start` (waits for health). With
 #                             MODEL=<id> set, verifies after the wait that
 #                             MODEL is among the served ids, or fails naming
-#                             both — the splash-ctl verify shape.
+#                             both — the splash-ctl verify shape — then
+#                             brings the weights up: MODEL already loaded is
+#                             done; otherwise POST /load under
+#                             OMLX_LOAD_TIMEOUT (default 600) and poll
+#                             /v1/models/status until loaded. The poll is
+#                             the verdict, never the POST's rc (the route
+#                             blocks until resident, so a short curl dies
+#                             mid-load); only past the deadline does up
+#                             die, naming the cause.
 #   omlx-ctl stop    [PORT]   native `omlx stop`.
 #   omlx-ctl restart [PORT]   native `omlx restart`.
 #   omlx-ctl served_model [PORT]
@@ -73,6 +81,8 @@
 # the key resolver $ENGINE_KEY_BIN, then `command -v engine-key`, then
 # ~/.local/bin/engine-key — the first two are the suite's seams.
 # OMLX_START_TIMEOUT / OMLX_STOP_TIMEOUT pass to the native --timeout flag.
+# OMLX_LOAD_TIMEOUT bounds `up`'s load leg (default 600): the /load POST
+# rides it and the status poll dies past it naming the cause.
 # restart passes no timeout: native `restart` accepts --timeout and no caller
 # sets one — a slow restart needs that twin wired; say so and it is one line.
 #
@@ -203,10 +213,10 @@ do_served_model() {
 # answered (the verdict is UNANSWERED, and the caller says so), 3 the key
 # command failed (REFUSED).
 post_route() {
-    local method=$1 path=$2 bodyfile=$3 code rc
+    local method=$1 path=$2 bodyfile=$3 timeout=${4:-30} code rc
     local key
     key=$(api_key) || { echo "REFUSED — the key command failed" >&2; return 3; }
-    code=$(curl -s -m 30 -X "$method" -o "$bodyfile" -w '%{http_code}' \
+    code=$(curl -s -m "$timeout" -X "$method" -o "$bodyfile" -w '%{http_code}' \
             -H "Authorization: Bearer $key" \
             "http://127.0.0.1:$PORT$path" 2>/dev/null)
     rc=$?
@@ -373,6 +383,96 @@ verify_model() { # MODEL is set: the started engine must serve it (start succeed
         || die "the engine answers for $(printf '%s\n' "$ids" | tr '\n' ' ')— not MODEL=$want"
 }
 
+# model_loaded MODEL — one GET of /v1/models/status for MODEL.
+# Exit 0 loaded, 1 unloaded, 2 not named in the status, 3 UNANSWERED /
+# REFUSED (nothing answered, wrong key, unparseable body). Prints the
+# is_loading flag on stdout when the row carries it, so the poll can name
+# "still loading" past the deadline instead of a bare "not loaded".
+model_loaded() {
+    local model=$1 body code rc key
+    key=$(api_key) || return 3
+    body=$(mktemp "${TMPDIR:-/tmp}/omlx-ctl-loadstate.XXXXXX") || return 3
+    code=$(curl -s -m 5 -o "$body" -w '%{http_code}' \
+            -H "Authorization: Bearer $key" \
+            "http://127.0.0.1:$PORT/v1/models/status" 2>/dev/null)
+    rc=$?
+    if [ $rc -ne 0 ] || [ "$code" = 000 ] || [ "$code" != 200 ]; then
+        rm -f "$body"
+        return 3
+    fi
+    python3 - "$body" "$model" <<'PYEOF'
+import json, sys
+try:
+    models = json.load(open(sys.argv[1])).get("models") or []
+    hit = [m for m in models if isinstance(m, dict) and m.get("id") == sys.argv[2]]
+except Exception:
+    sys.exit(3)
+if not hit:
+    sys.exit(2)
+if hit[0].get("is_loading"):
+    print("is_loading")
+sys.exit(0 if hit[0].get("loaded") else 1)
+PYEOF
+    rc=$?
+    rm -f "$body"
+    return $rc
+}
+
+# load_leg MODEL — the cold-start leg `up` owes pibar: the native start
+# preloads only pinned models, so a served-but-unloaded MODEL must be
+# brought up here or the caller's id-wait expires on an engine that did
+# start. POST /load under OMLX_LOAD_TIMEOUT (default 600), then poll the
+# status until loaded — the poll is the verdict, never the POST's rc: the
+# route blocks until resident, so a short curl would die mid-load and a
+# fast 200 proves nothing about residency. A server refusal (404/409/507/
+# 401/403) dies at once naming the cause; anything else polls, and only
+# past the deadline does up die, naming the last observed state.
+load_leg() {
+    local want=$1 timeout=${OMLX_LOAD_TIMEOUT:-600} bodyfile code rc note
+    case "$timeout" in *[!0-9]*|'') die "OMLX_LOAD_TIMEOUT=$timeout is not a number of seconds" ;; esac
+    model_loaded "$want" >/dev/null && return 0   # already resident: no POST
+    rc=$?
+    case $rc in
+        2) die "up: $want is served but the status on :$PORT names no such model — cannot load it" ;;
+        3) die "up: :$PORT answers no readable /v1/models/status — cannot load $want" ;;
+    esac
+    bodyfile=$(mktemp "${TMPDIR:-/tmp}/omlx-ctl-upload.XXXXXX") || die "up: cannot make a temp file for the load POST"
+    code=$(post_route POST "/v1/models/$want/load" "$bodyfile" "$timeout")
+    rc=$?
+    note=""
+    if [ $rc -eq 0 ]; then
+        case "$code" in
+            200) ;;
+            404) rm -f "$bodyfile"; die "up: load refused — no such model $want ($(detail "$bodyfile"))" ;;
+            409) rm -f "$bodyfile"; die "up: load refused — $want is busy ($(detail "$bodyfile"))" ;;
+            507) rm -f "$bodyfile"; die "up: load refused — out of memory for $want ($(detail "$bodyfile"))" ;;
+            401|403) rm -f "$bodyfile"; die "up: load REFUSED — :$PORT answered HTTP $code" ;;
+            *) note="load POST answered HTTP $code" ;;
+        esac
+    elif [ $rc -eq 3 ]; then
+        rm -f "$bodyfile"
+        die "up: load REFUSED — the key command failed"
+    else
+        note="load POST got no answer"
+    fi
+    rm -f "$bodyfile"
+    local deadline=$(( $(date +%s) + timeout )) last
+    while :; do
+        last=$(model_loaded "$want")
+        rc=$?
+        [ $rc -eq 0 ] && return 0
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            case $rc in
+                2) die "up: $want vanished from the status on :$PORT within ${timeout}s" ;;
+                3) die "up: :$PORT answers no readable /v1/models/status within ${timeout}s — $want not confirmed loaded" ;;
+                *) [ "$last" = "is_loading" ] && die "up: $want still loading after ${timeout}s" \
+                       || die "up: $want not loaded after ${timeout}s" ;;
+            esac
+        fi
+        sleep 1
+    done
+}
+
 do_up() {
     if [ -n "${OMLX_START_TIMEOUT:-}" ]; then
         native start --timeout "$OMLX_START_TIMEOUT"
@@ -381,7 +481,7 @@ do_up() {
     fi
     local rc=$?
     [ "$rc" -eq 0 ] || die "native omlx start failed (rc=$rc) — the engine was not started, MODEL was not verified"
-    if [ -n "${MODEL:-}" ]; then verify_model; fi
+    if [ -n "${MODEL:-}" ]; then verify_model; load_leg "$MODEL"; fi
 }
 
 do_stop() {

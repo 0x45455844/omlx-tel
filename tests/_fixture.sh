@@ -32,18 +32,28 @@ printf 'lsof %s\n' "$*" >> "${FAKE_CALLS:?}"
 exit 0
 EOF
 
-    # curl: writes FAKE_BODY to the -o target, prints FAKE_CODE (default 200).
+    # curl: writes a body to the -o target, prints FAKE_CODE (default 200).
     # FAKE_CURL_RC=7 simulates a refused connection (curl's own exit code).
+    # The body dispatches on the URL: FAKE_STATUS_BODY for /v1/models/status,
+    # FAKE_LOAD_BODY for a /load POST, FAKE_BODY for everything else — a
+    # single static body cannot serve the load leg's two different reads.
     cat > "$SANDBOX/bin/curl" <<'EOF'
 #!/bin/sh
 printf 'curl %s\n' "$*" >> "${FAKE_CALLS:?}"
 out=""
 prev=""
+url=""
 for a in "$@"; do
     [ "$prev" = "-o" ] && out=$a
+    case "$a" in http://*) url=$a ;; esac
     prev=$a
 done
-[ -n "$out" ] && [ -n "${FAKE_BODY:-}" ] && printf '%s' "$FAKE_BODY" > "$out"
+body="${FAKE_BODY:-}"
+case "$url" in
+    *"/v1/models/status"*) [ -n "${FAKE_STATUS_BODY:-}" ] && body="$FAKE_STATUS_BODY" ;;
+    *"/load"*) [ -n "${FAKE_LOAD_BODY:-}" ] && body="$FAKE_LOAD_BODY" ;;
+esac
+[ -n "$out" ] && [ -n "$body" ] && printf '%s' "$body" > "$out"
 printf '%s' "${FAKE_CODE:-200}"
 [ "${FAKE_CURL_RC:-0}" = 0 ] || exit "$FAKE_CURL_RC"
 exit 0
