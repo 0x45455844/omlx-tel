@@ -428,7 +428,7 @@ PYEOF
 # 401/403) dies at once naming the cause; anything else polls, and only
 # past the deadline does up die, naming the last observed state.
 load_leg() {
-    local want=$1 timeout=${OMLX_LOAD_TIMEOUT:-600} bodyfile code rc note
+    local want=$1 timeout=${OMLX_LOAD_TIMEOUT:-600} bodyfile code rc note d
     case "$timeout" in *[!0-9]*|'') die "OMLX_LOAD_TIMEOUT=$timeout is not a number of seconds" ;; esac
     model_loaded "$want" >/dev/null && return 0   # already resident: no POST
     rc=$?
@@ -443,9 +443,12 @@ load_leg() {
     if [ $rc -eq 0 ]; then
         case "$code" in
             200) ;;
-            404) rm -f "$bodyfile"; die "up: load refused — no such model $want ($(detail "$bodyfile"))" ;;
-            409) rm -f "$bodyfile"; die "up: load refused — $want is busy ($(detail "$bodyfile"))" ;;
-            507) rm -f "$bodyfile"; die "up: load refused — out of memory for $want ($(detail "$bodyfile"))" ;;
+            # Read the server's detail BEFORE removing the body file:
+            # `rm` first would leave `die`'s expansion reading a deleted
+            # file and the cause would land as empty parens.
+            404) d=$(detail "$bodyfile"); rm -f "$bodyfile"; die "up: load refused — no such model $want ($d)" ;;
+            409) d=$(detail "$bodyfile"); rm -f "$bodyfile"; die "up: load refused — $want is busy ($d)" ;;
+            507) d=$(detail "$bodyfile"); rm -f "$bodyfile"; die "up: load refused — out of memory for $want ($d)" ;;
             401|403) rm -f "$bodyfile"; die "up: load REFUSED — :$PORT answered HTTP $code" ;;
             *) note="load POST answered HTTP $code" ;;
         esac
@@ -462,11 +465,14 @@ load_leg() {
         rc=$?
         [ $rc -eq 0 ] && return 0
         if [ "$(date +%s)" -ge "$deadline" ]; then
+            # The note carries whatever the load POST itself said (an
+            # unexpected HTTP code, or no answer at all): the deadline
+            # must not mislabel a server error as a plain "not loaded".
             case $rc in
-                2) die "up: $want vanished from the status on :$PORT within ${timeout}s" ;;
-                3) die "up: :$PORT answers no readable /v1/models/status within ${timeout}s — $want not confirmed loaded" ;;
-                *) [ "$last" = "is_loading" ] && die "up: $want still loading after ${timeout}s" \
-                       || die "up: $want not loaded after ${timeout}s" ;;
+                2) die "up: $want vanished from the status on :$PORT within ${timeout}s${note:+ — $note}" ;;
+                3) die "up: :$PORT answers no readable /v1/models/status within ${timeout}s — $want not confirmed loaded${note:+ — $note}" ;;
+                *) [ "$last" = "is_loading" ] && die "up: $want still loading after ${timeout}s${note:+ — $note}" \
+                       || die "up: $want not loaded after ${timeout}s${note:+ — $note}" ;;
             esac
         fi
         sleep 1

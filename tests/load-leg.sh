@@ -83,13 +83,17 @@ else
 fi
 kill_fake
 
-# ---- already loaded: no POST at all ---------------------------------------
+# ---- already loaded: status read, no POST at all --------------------------
+# The status GET is the load-leg assertion: with the leg removed the
+# up would verify and stop, never polling — this case must go red
+# under that inversion, not stay green on verify_model alone.
 FAKE_PRELOAD=$NEMO start_fake
 if MODEL=$NEMO OMLX_LOAD_TIMEOUT=30 "$repo/omlx-ctl" up "$FAKE_PORT" >/dev/null 2>&1; then
-    if grep -q "POST /v1/models/$NEMO/load" "$scratch/posts"; then
-        bad "already-loaded up still POSTed the load"
+    if grep -q 'GET /v1/models/status' "$scratch/posts" \
+        && ! grep -q "POST /v1/models/$NEMO/load" "$scratch/posts"; then
+        ok "already-loaded up reads status and skips the load POST"
     else
-        ok "already-loaded up skips the load POST"
+        bad "already-loaded up did not read status / did POST the load: $(cat "$scratch/posts")"
     fi
 else
     bad "already-loaded up failed"
@@ -109,16 +113,8 @@ err=$(MODEL=$NEMO OMLX_LOAD_TIMEOUT=2 "$repo/omlx-ctl" up "$FAKE_PORT" 2>&1) \
 }
 kill_fake
 
-# ---- unserved MODEL still fails before any load ----------------------------
-start_fake
-err=$(MODEL=ghost OMLX_LOAD_TIMEOUT=30 "$repo/omlx-ctl" up "$FAKE_PORT" 2>&1) \
-    && bad "up accepted an unserved MODEL" || {
-    grep -q 'ghost' <<< "$err" \
-        && ! grep -q 'POST /v1/models/.*/load' "$scratch/posts" \
-        && ok "unserved MODEL fails at the verify, no load POST" \
-        || bad "unserved refusal wrong: $err (posts: $(cat "$scratch/posts"))"
-}
-kill_fake
+# (An unserved MODEL failing at the verify lives in verbs.sh: it is
+# verify_model's case, not the load leg's.)
 
 # ---- a non-numeric OMLX_LOAD_TIMEOUT is a call error, not a hang -----------
 start_fake
