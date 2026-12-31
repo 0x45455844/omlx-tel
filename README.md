@@ -18,14 +18,10 @@ trio reads it.
 
 ## Install
 
-The engine first (however this box got it — the app, or a pip install), then
-the scripts linked into `~/.local/bin`:
-
-```sh
-ln -s "$PWD/omlx-up"  ~/.local/bin/omlx-up
-ln -s "$PWD/omlx-ctl" ~/.local/bin/omlx-ctl
-ln -s "$PWD/omlx-tel" ~/.local/bin/omlx-tel
-```
+The engine first (however this box got it — the app, or a pip install),
+then `./setup.sh`: it symlinks the trio into `$PIBAR_CTL` (default
+`~/.local/bin`) with `ln -sfn` and prints the next step. Idempotent —
+re-run after a `git pull`.
 
 SYMLINKS, not copies: the scripts resolve their own directory for
 `models.list` and the sibling `omlx-ctl` — a copy would orphan both beside
