@@ -1,9 +1,9 @@
 {
   "name": "omlx-tel",
   "version": "0.2.0",
-  "private": true,
-  "license": "UNLICENSED",
-  "description": "omlx family trio for the pibar loop: up starts and loads, ctl commands over the native CLI and the server's own routes, tel reports residency and the ledger — offline gates against fakes",
+  "private": false,
+  "license": "MIT",
+  "description": "omlx family trio for the pibar loop: up starts and loads, ctl commands over the native CLI and the server's own routes, tel reports residency and the ledger \u2014 offline gates against fakes",
   "scripts": {
     "test": "bash tests/run-all.sh"
   }

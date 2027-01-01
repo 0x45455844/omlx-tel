@@ -1,8 +1,3 @@
-<!-- budget: ≤ 120 lines / 8 KB — read whole by whoever adopts or debugs a
-     box: the outward interface of the trio beside it. CAP-RAISE dykzei-
-     agreed; FOLLOWUP: manual review of this README (dykzei's).
-     At 109 / 5.3 KB → ok. Check: ~/.pi/scripts/doc-budget -->
-
 # omlx-tel
 
 The OMLX toolchain for Apple silicon Macs: the local
@@ -17,6 +12,11 @@ installed or downloaded by this repo: it owns its own store
 trio reads it.
 
 ## Install
+
+```sh
+git clone https://github.com/0x45455844/omlx-tel.git
+cd omlx-tel
+```
 
 The engine first (however this box got it — the app, or a pip install),
 then `./setup.sh`: it symlinks the trio into `$PIBAR_CTL` (default

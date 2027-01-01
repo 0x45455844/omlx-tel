@@ -217,7 +217,7 @@ def wired_row(alias: str, port: int) -> dict | None:
 
 
 def qualify(alias: str, port: int) -> None:
-    """Local AND wired, or death naming the missing leg (dykzei's ruling:
+    """Local AND wired, or death naming the missing leg (owner's ruling:
     both legs qualify a new model; a pick that carries only one is refused
     with the reason, never started half-way)."""
     if not has_weights_folder(alias):
