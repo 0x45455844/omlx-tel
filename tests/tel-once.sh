@@ -121,7 +121,7 @@ grep -q "$NEMO" <<< "$out" && grep -q "loaded · window 1048576" <<< "$out" \
     || bad "the wired model's residency and served window are not rendered: $out"
 grep -q "43 req · 11722 tok · 81.9 tok/s" <<< "$out" \
     || bad "the ledger's per-model numbers are not rendered: $out"
-grep -q "temp 1.0 · top_p 1.0 · mtp on · think off" <<< "$out" \
+grep -q "temp 1.0 · top_p 1.0 · mtp on · think-budget off" <<< "$out" \
     || bad "the settings store's sampling is not rendered: $out"
 grep -q "window native (row 262144)" <<< "$out" \
     || bad "row drift is not named: $out"

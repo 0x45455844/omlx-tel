@@ -213,10 +213,14 @@ def sampling_line(settings: dict) -> str:
         value = settings.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             parts.append(f"{name} {value}")
-    for key, name in (("mtp_enabled", "mtp"), ("thinking_budget_enabled", "think")):
+    for key, name in (("mtp_enabled", "mtp"), ("thinking_budget_enabled", "think-budget")):
         value = settings.get(key)
         if isinstance(value, bool):
-            parts.append(f"{name} {'on' if value else 'off'}")
+            part = f"{name} {'on' if value else 'off'}"
+            if value and isinstance(settings.get("thinking_budget_tokens"), int) \
+                    and settings["thinking_budget_tokens"] > 0:
+                part += f" {settings['thinking_budget_tokens']}"
+            parts.append(part)
     window = settings.get("max_context_window")
     if isinstance(window, int) and window > 0:
         parts.append(f"declared window {window}")
